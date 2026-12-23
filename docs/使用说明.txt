@@ -1,0 +1,101 @@
+WorkBuddy Codex 客户端 使用说明
+================================
+
+这个程序让你在自己的 Codex 里使用自己 WorkBuddy 账号的额度。
+它内置了 WorkBuddy 本地桥、控制台、Codex 模型管理页面和 Node 运行时，
+不需要安装 Node.js，也不需要安装 DSH（DeepSeek Harness）或任何插件。
+
+
+一、运行前准备
+--------------
+1. Windows 10 / 11（64 位）。
+2. 电脑上已经安装 Codex（Codex 桌面版或 Codex CLI 都可以），并且至少成功运行过一次。
+3. 有一个 WorkBuddy 账号，且已完成登录（二选一）：
+   - 安装 WorkBuddy 桌面版并登录；或者
+   - 启动本程序后，在控制台页面里用「插件登录」完成网页授权。
+
+注意：这个程序只借用本机的 WorkBuddy 登录状态，不会附带任何人的账号或令牌。
+你和朋友各自登录自己的账号，用的就是各自账号的额度。
+
+
+二、第一次使用
+--------------
+1. 先把 WorkBuddy-Codex.exe 放到一个普通文件夹里再双击，例如桌面或 D:\WorkBuddy-Codex\。
+   ★ 不要把 exe 放在 DeepSeek Harness 的工作区（例如 D:\dsh\...）里运行：
+     那个目录受文件沙箱限制，放在里面的 exe 及其子进程不能往 %LOCALAPPDATA% 写东西，
+     启动时会弹「启动失败：对路径 C:\Users\...\payload-xxxx.zip 的访问被拒绝」。
+     把同一个 exe 复制到桌面再双击就能正常运行（已验证）。
+   - 如果 Windows 提示「Windows 已保护你的电脑 / 未知发布者」，点「更多信息」→「仍要运行」。
+     （这个 exe 没有购买代码签名证书，属于正常提示。）
+2. 首次启动会把程序解压到本机：
+   %LOCALAPPDATA%\WorkBuddy-Codex\versions\<版本指纹>\
+   然后自动启动本地服务，并在浏览器打开控制台：http://127.0.0.1:8792/
+   右下角任务栏的「^」隐藏区里会出现 WorkBuddy 图标（蓝色鲸鱼/托盘图标）。
+3. 在控制台里打开「Codex 模型管理」（页面左侧或顶部入口，也可直接访问
+   http://127.0.0.1:8792/codex-models.html）：
+   - 如果提示桥没有启动：确认 WorkBuddy 已登录后，点「启动桥服务」。
+   - 勾选你希望在 Codex 里出现的模型，选择默认模型，点「应用」。
+4. 完全退出 Codex（包括右下角托盘里的 Codex），然后重新打开 Codex。
+   在模型选择器里就能看到 WorkBuddy 提供的模型了。
+   建议选带 WorkBuddy 标记的模型（底层配置里已写入本地桥地址与令牌）。
+
+
+三、日常使用
+------------
+- 双击 WorkBuddy-Codex.exe 即可启动（已经在运行时会直接打开控制台）。
+- 托盘图标（任务栏右下角「^」里）：双击 = 打开控制台；右键 = 启动/停止/重启服务、
+  开机自动启动、检测更新、退出托盘。
+- 关闭浏览器标签页不会停止服务；需要停止时用托盘菜单里的「退出」。
+- 想恢复 Codex 原来的配置：在控制台「Codex 模型管理」里把模型改回去，或使用
+  页面上的还原/撤销入口；每次应用前的原文件都备份在
+  %LOCALAPPDATA%\WorkBuddy-Codex\versions\<版本指纹>\app\.backup\client-configs\ 下。
+
+
+四、常见问题
+------------
+Q：Codex 里看不到模型？
+A：先完全退出并重启 Codex；确认控制台里「Codex 模型管理」显示已应用、桥在运行。
+
+Q：控制台提示「桥未运行 / 登录文件不存在」？
+A：安装并登录 WorkBuddy 桌面版，或使用控制台的「插件登录」；
+   然后点「启动桥服务」。登录后刷新控制台。
+
+Q：端口被占用？
+A：默认控制台 8792、桥 8790。可在程序目录的 .env 文件里设置
+   DASHBOARD_PORT 和 WORKBUDDY_PORT（改完重启服务）。
+
+Q：启动失败想看日志？
+A：%LOCALAPPDATA%\WorkBuddy-Codex\logs\launcher.log
+   以及程序目录 app\dashboard\server.log、tray.trace.log。
+
+Q：启动时提示「访问被拒绝 / UnauthorizedAccessException」，或者点开没反应？
+A：最常见的原因是 exe 放在了受限制的目录里（典型：DeepSeek Harness 的工作区 D:\dsh 下面）。
+   把 WorkBuddy-Codex.exe 复制到桌面（或 D:\WorkBuddy-Codex\ 这类普通目录）再双击。
+   新版启动器在默认数据目录不可写时会自动改用备用目录（exe 同级的 WorkBuddy-Codex-data、
+   临时目录等）并记录到日志；但 exe 位于受限目录时，解压出来的 Node 同样受限，
+   所以仍建议把 exe 移到桌面等普通位置。错误详情见 %TEMP%\WorkBuddy-Codex-launcher-error.log
+   和 exe 同级的 WorkBuddy-Codex-launcher-error.log。
+
+Q：安全吗？会不会把额度给别人用？
+A：桥只监听 127.0.0.1（本机回环），外部网络访问不到；
+   每个使用者用自己的 WorkBuddy 账号登录，额度从各自账号扣。
+
+
+五、卸载
+--------
+1. 托盘右键 → 关闭「开机自动启动」→「退出托盘」，并在托盘里停止服务。
+2. 删除以下文件夹：
+   %LOCALAPPDATA%\WorkBuddy-Codex
+   %USERPROFILE%\.workbuddy-bridge
+3. 如果之前应用过 Codex 接入，在控制台还原，或手动恢复 Codex 的配置备份。
+
+
+六、版本说明
+------------
+- 基于 workbuddy-to-dsh 1.27.2（github.com/Ianzhyh/workbuddy-to-dsh）打包，
+  并包含本机补丁：Codex 模型管理页面与接口、托盘账号切换、模型目录被删后回填的修复、
+  8790 端口冲突修复（客户端账号掉线/换账号后重启桥不再报「端口已被另一个账号的桥占用」，
+  会自动停掉旧桥再以当前账号启动）、以及打包版专用的 Node 路径适配。
+- 内置 Node.js v24.22.3（MIT 许可，许可全文见程序目录 runtime/Node-LICENSE.txt）。
+- 这是离线打包版，不随上游插件自动更新；需要更新时替换成新版 exe 即可
+  （新版会解压到新的 versions 目录，不影响旧版本）。

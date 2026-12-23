@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex 模型管理 · WorkBuddy 控制台</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="stylesheet" href="/style.css">
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('wb.theme');
+    if (t !== 'light' && t !== 'dark') {
+      t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+    document.documentElement.setAttribute('data-theme', t);
+    var a = localStorage.getItem('wb.accent');
+    if (a && a !== 'blue') document.documentElement.setAttribute('data-accent', a);
+  } catch (e) {}
+})();
+</script>
+<style>
+  :root { --cm-radius: 14px; }
+  html, body { min-height: 100vh; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-size: 13.5px; line-height: 1.5; }
+  .cm-top {
+    position: sticky; top: 0; z-index: 30; display: flex; align-items: center; gap: 12px;
+    padding: 12px 20px; background: var(--glass-bg, var(--bg));
+    -webkit-backdrop-filter: blur(12px) saturate(140%); backdrop-filter: blur(12px) saturate(140%);
+    border-bottom: 1px solid var(--border);
+  }
+  .cm-top h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
+  .cm-top .cm-sub { color: var(--muted); font-size: 12px; }
+  .cm-top .cm-back {
+    margin-left: auto; display: inline-flex; align-items: center; height: 30px; padding: 0 12px;
+    border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text);
+    text-decoration: none; font-size: 12.5px; background: var(--surface);
+  }
+  .cm-top .cm-back:hover { background: var(--surface-hover); }
+  .cm-wrap { max-width: 1040px; margin: 0 auto; padding: 18px 20px 120px; }
+  .cm-status {
+    display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: center;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--cm-radius);
+    padding: 12px 16px; margin-bottom: 14px; box-shadow: var(--shadow-card, none);
+  }
+  .cm-status .cm-kv { display: flex; align-items: baseline; gap: 6px; font-size: 12.5px; }
+  .cm-status .cm-kv span { color: var(--muted); }
+  .cm-status .cm-kv b { font-weight: 600; }
+  .cm-tag { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 6px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); background: var(--surface-subtle); color: var(--text-secondary); }
+  .cm-tag.ok { background: var(--ok-soft, #30d1581f); color: var(--ok, #248a3d); border-color: var(--ok-border, transparent); }
+  .cm-tag.warn { background: var(--warn-soft, #ff9f0a1f); color: var(--warn, #b25000); border-color: var(--warn-border, transparent); }
+  .cm-tag.info { background: var(--primary-soft); color: var(--primary-text); border-color: var(--primary-border, transparent); }
+  .cm-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .cm-search {
+    flex: 1 1 220px; min-width: 160px; height: 32px; padding: 0 10px; font: inherit; font-size: 12.5px;
+    color: var(--text); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; outline: none;
+  }
+  .cm-search:focus { border-color: var(--primary); box-shadow: var(--ring, 0 0 0 3px #0a84ff52); background: var(--surface); }
+  .cm-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px;
+    font: inherit; font-size: 12.5px; font-weight: 500; color: var(--text); background: var(--surface);
+    border: 1px solid var(--border-strong); border-radius: 8px; cursor: pointer; white-space: nowrap;
+  }
+  .cm-btn:hover:not(:disabled) { background: var(--surface-hover); }
+  .cm-btn:disabled { opacity: .45; cursor: not-allowed; }
+  .cm-btn.primary { background: var(--primary-solid, var(--primary)); color: var(--on-solid, #fff); border-color: transparent; font-weight: 600; padding: 0 18px; height: 36px; }
+  .cm-btn.primary:hover:not(:disabled) { background: var(--primary-solid-hover, var(--primary-hover, var(--primary))); }
+  .cm-count { color: var(--muted); font-size: 12px; margin-left: auto; white-space: nowrap; }
+  .cm-list { display: flex; flex-direction: column; gap: 8px; }
+  .cm-row {
+    display: flex; gap: 12px; align-items: flex-start; padding: 11px 14px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    transition: border-color .14s, background-color .14s;
+  }
+  .cm-row:hover { border-color: var(--border-strong); }
+  .cm-row.on { border-color: var(--primary-border, var(--border-strong)); }
+  .cm-row.off .cm-title, .cm-row.off .cm-meta, .cm-row.off .cm-efforts { opacity: .55; }
+  .cm-row .cm-check { padding-top: 2px; }
+  .cm-row input[type=checkbox], .cm-row input[type=radio] { width: 15px; height: 15px; margin: 0; accent-color: var(--primary); cursor: pointer; }
+  .cm-body { flex: 1 1 auto; min-width: 0; }
+  .cm-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+  .cm-name { font-size: 13.5px; font-weight: 620; letter-spacing: -.01em; overflow-wrap: anywhere; }
+  .cm-id { font-family: var(--font-mono, ui-monospace, Consolas, monospace); font-size: 11.5px; color: var(--muted); background: var(--surface-subtle); border-radius: 5px; padding: 1px 6px; }
+  .cm-meta { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+  .cm-efforts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+  .cm-chip {
+    display: inline-flex; align-items: center; height: 24px; padding: 0 9px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface-subtle); color: var(--text-secondary);
+    font: inherit; font-size: 11.5px; font-weight: 500; cursor: pointer; user-select: none;
+  }
+  .cm-chip:hover { border-color: var(--border-strong); }
+  .cm-chip.on { background: var(--primary-soft); color: var(--primary-text); border-color: var(--primary-border, var(--primary)); font-weight: 600; }
+  .cm-chip.disabled { opacity: .4; cursor: not-allowed; }
+  .cm-default { display: inline-flex; align-items: center; gap: 5px; margin-left: 4px; font-size: 11.5px; color: var(--muted); }
+  .cm-select {
+    height: 24px; padding: 0 6px; font: inherit; font-size: 11.5px; color: var(--text);
+    background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 6px;
+  }
+  .cm-side { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+  .cm-radio { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+  .cm-radio.on { color: var(--primary-text); font-weight: 600; }
+  .cm-empty { padding: 28px 16px; text-align: center; color: var(--muted); border: 1px dashed var(--border-strong); border-radius: 12px; }
+  .cm-foot {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; display: flex; align-items: center; gap: 12px;
+    padding: 12px 20px; background: var(--glass-bg, var(--bg));
+    -webkit-backdrop-filter: blur(12px) saturate(140%); backdrop-filter: blur(12px) saturate(140%);
+    border-top: 1px solid var(--border);
+  }
+  .cm-foot .cm-msg { flex: 1 1 auto; min-width: 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+  .cm-foot .cm-msg.ok { color: var(--ok, #248a3d); }
+  .cm-foot .cm-msg.err { color: var(--fail, #d70015); }
+  .cm-hint { color: var(--muted); font-size: 12px; margin: 0 0 12px; line-height: 1.6; }
+  .cm-note { color: var(--faint, var(--muted)); font-size: 11.5px; margin-top: 16px; line-height: 1.6; }
+  @media (max-width: 560px) {
+    .cm-side { flex-direction: row; }
+    .cm-row { flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<header class="cm-top">
+  <h1>Codex 模型管理</h1>
+  <span class="cm-sub">管理写进 Codex 的模型清单与思考档位 · 本机增强</span>
+  <a class="cm-back" href="/">返回控制台</a>
+</header>
+<main class="cm-wrap">
+  <section class="cm-status" id="status" aria-live="polite"></section>
+  <p class="cm-hint">
+    勾选哪些模型，Codex 的模型选择器里就出现哪些 —— 写进 <code>~/.codex/config.toml</code> 的
+    <code>model_catalog_json</code> 指向的目录（只列 WorkBuddy 的模型，原目录会备份，撤销接入时按记录还原）。
+    每个推理模型的可用档位与默认档位也在这里定。
+  </p>
+  <div class="cm-toolbar">
+    <input class="cm-search" id="search" type="search" placeholder="搜索模型 id 或名字…" autocomplete="off" spellcheck="false">
+    <button class="cm-btn" id="btn-all" type="button">全选</button>
+    <button class="cm-btn" id="btn-none" type="button">全不选</button>
+    <button class="cm-btn" id="btn-reload" type="button">重新读取</button>
+    <span class="cm-count" id="count"></span>
+  </div>
+  <div class="cm-list" id="list"></div>
+  <p class="cm-note" id="note"></p>
+</main>
+<footer class="cm-foot">
+  <span class="cm-msg" id="msg"></span>
+  <button class="cm-btn primary" id="btn-save" type="button">保存并应用到 Codex</button>
+</footer>
+<script>
+(function () {
+  'use strict';
+  var state = null;     // GET /api/codex-models 的原始结果
+  var draft = null;     // 正在编辑的副本：{ models:[...], main }
+  var filterText = '';
+  var busy = false;
+  var msgTimer = null;
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  function api(path, opts) {
+    opts = opts || {};
+    var headers = { 'x-workbuddy-panel': '1' };
+    var init = { method: opts.method || 'GET', headers: headers, cache: 'no-store' };
+    if (opts.body !== undefined) {
+      headers['content-type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
+    return fetch(path, init).then(function (res) {
+      return res.json().catch(function () { return null; }).then(function (data) {
+        if (!res.ok) {
+          var err = new Error((data && (data.error || data.message)) || ('HTTP ' + res.status));
+          err.data = data;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+
+  function fmtK(n) {
+    n = Number(n) || 0;
+    if (n >= 1000000) return (Math.round(n / 100000) / 10) + 'M';
+    if (n >= 1000) return Math.round(n / 1000) + 'K';
+    return String(n);
+  }
+
+  function setMsg(text, kind) {
+    var el = $('msg');
+    el.textContent = text || '';
+    el.className = 'cm-msg' + (kind ? ' ' + kind : '');
+    if (msgTimer) { clearTimeout(msgTimer); msgTimer = null; }
+    if (kind === 'ok' && text) msgTimer = setTimeout(function () { el.textContent = ''; el.className = 'cm-msg'; }, 9000);
+  }
+
+  function visibleModels() {
+    if (!draft) return [];
+    var q = filterText.trim().toLowerCase();
+    if (!q) return draft.models;
+    return draft.models.filter(function (m) {
+      return String(m.id).toLowerCase().indexOf(q) >= 0 || String(m.name || '').toLowerCase().indexOf(q) >= 0;
+    });
+  }
+
+  function rebuildDraft(fromState) {
+    state = fromState;
+    draft = {
+      models: (fromState.models || []).map(function (m) {
+        return {
+          id: m.id,
+          name: m.name,
+          context: m.context,
+          maxOutput: m.maxOutput,
+          reasoning: m.reasoning,
+          measuredEfforts: m.measuredEfforts ? m.measuredEfforts.slice() : null,
+          efforts: m.efforts ? m.efforts.slice() : null,
+          defaultEffort: m.defaultEffort || null,
+          selected: !!m.selected,
+        };
+      }),
+      main: fromState.currentModel || null,
+    };
+    var sel = draft.models.filter(function (m) { return m.selected; });
+    if (!draft.main || !sel.some(function (m) { return m.id === draft.main; })) {
+      draft.main = sel.length ? sel[0].id : null;
+    }
+  }
+
+  function renderStatus() {
+    var el = $('status');
+    el.textContent = '';
+    var connected = !!(state && state.connected);
+    var sel = draft ? draft.models.filter(function (m) { return m.selected; }).length : 0;
+    var total = draft ? draft.models.length : 0;
+    function kv(label, value, cls) {
+      var wrap = document.createElement('div'); wrap.className = 'cm-kv';
+      var s = document.createElement('span'); s.textContent = label; wrap.appendChild(s);
+      if (cls) {
+        var tag = document.createElement('b'); tag.className = 'cm-tag ' + cls; tag.textContent = value; wrap.appendChild(tag);
+      } else {
+        var b = document.createElement('b'); b.textContent = value; wrap.appendChild(b);
+      }
+      el.appendChild(wrap);
+    }
+    kv('Codex 接入', connected ? '已接入桥' : '未接入（保存后自动接入）', connected ? 'ok' : 'warn');
+    kv('主模型', (state && state.currentModel) || '—');
+    kv('目录里生效的模型', String(sel) + ' / ' + String(total) + ' 个');
+    if (state && state.templateDefault) kv('模板默认档位', String(state.templateDefault));
+    var reset = document.createElement('button');
+    reset.type = 'button'; reset.className = 'cm-btn'; reset.style.marginLeft = 'auto'; reset.style.height = '26px'; reset.style.fontSize = '11.5px';
+    reset.textContent = '从文件重新读取';
+    reset.addEventListener('click', function () { load(true); });
+    el.appendChild(reset);
+  }
+
+  function renderList() {
+    var listEl = $('list');
+    listEl.textContent = '';
+    if (!draft) return;
+    var rows = visibleModels();
+    if (!rows.length) {
+      var empty = document.createElement('div');
+      empty.className = 'cm-empty';
+      empty.textContent = draft.models.length ? '没有匹配的模型' : '桥没有返回任何可用的对话模型';
+      listEl.appendChild(empty);
+    }
+    rows.forEach(function (m) {
+      var row = document.createElement('div');
+      row.className = 'cm-row ' + (m.selected ? 'on' : 'off');
+
+      var cbWrap = document.createElement('div'); cbWrap.className = 'cm-check';
+      var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = m.selected;
+      cb.title = m.selected ? '取消勾选：从 Codex 的模型清单里移除' : '勾选：写进 Codex 的模型清单';
+      cb.addEventListener('change', function () {
+        m.selected = cb.checked;
+        if (m.selected) { if (!draft.main) draft.main = m.id; }
+        else if (draft.main === m.id) {
+          var next = draft.models.filter(function (x) { return x.selected; })[0];
+          draft.main = next ? next.id : null;
+        }
+        renderAll();
+      });
+      cbWrap.appendChild(cb);
+      row.appendChild(cbWrap);
+
+      var body = document.createElement('div'); body.className = 'cm-body';
+      var title = document.createElement('div'); title.className = 'cm-title';
+      var name = document.createElement('span'); name.className = 'cm-name'; name.textContent = m.name || m.id; title.appendChild(name);
+      var idc = document.createElement('code'); idc.className = 'cm-id'; idc.textContent = m.id; title.appendChild(idc);
+      if (draft.main === m.id && m.selected) {
+        var mainTag = document.createElement('span'); mainTag.className = 'cm-tag info'; mainTag.textContent = '主模型'; title.appendChild(mainTag);
+      }
+      body.appendChild(title);
+
+      var meta = document.createElement('div'); meta.className = 'cm-meta';
+      meta.textContent = '上下文 ' + fmtK(m.context) + ' · 最大输出 ' + fmtK(m.maxOutput) +
+        (m.reasoning ? ' · 实测档位 ' + m.measuredEfforts.join(' / ') : ' · 非推理模型（无思考档位）');
+      body.appendChild(meta);
+
+      if (m.reasoning && m.measuredEfforts && m.measuredEfforts.length) {
+        var eff = document.createElement('div'); eff.className = 'cm-efforts';
+        m.measuredEfforts.forEach(function (level) {
+          var on = m.efforts.indexOf(level) >= 0;
+          var chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = 'cm-chip' + (on ? ' on' : '') + (on && m.efforts.length === 1 ? ' disabled' : '');
+          chip.textContent = level;
+          chip.title = on ? (m.efforts.length === 1 ? '至少保留一个档位' : '点击取消这个档位') : '点击启用这个档位';
+          chip.addEventListener('click', function () {
+            if (on) {
+              if (m.efforts.length <= 1) { setMsg('至少保留一个档位（' + m.id + '）', 'err'); return; }
+              m.efforts = m.efforts.filter(function (x) { return x !== level; });
+              if (!m.efforts.some(function (x) { return x === m.defaultEffort; })) {
+                m.defaultEffort = m.efforts.indexOf('medium') >= 0 ? 'medium' : m.efforts[0];
+              }
+            } else {
+              m.efforts = m.measuredEfforts.filter(function (x) { return x === level || m.efforts.indexOf(x) >= 0; });
+              if (!m.defaultEffort || m.efforts.indexOf(m.defaultEffort) < 0) m.defaultEffort = m.efforts[0];
+            }
+            renderAll();
+          });
+          eff.appendChild(chip);
+        });
+        var dl = document.createElement('label'); dl.className = 'cm-default';
+        var dlText = document.createElement('span'); dlText.textContent = '默认'; dl.appendChild(dlText);
+        var selEl = document.createElement('select'); selEl.className = 'cm-select';
+        m.efforts.forEach(function (level) {
+          var o = document.createElement('option'); o.value = level; o.textContent = level; if (level === m.defaultEffort) o.selected = true; selEl.appendChild(o);
+        });
+        selEl.addEventListener('change', function () { m.defaultEffort = selEl.value; renderAll(); });
+        dl.appendChild(selEl);
+        eff.appendChild(dl);
+        body.appendChild(eff);
+      }
+      row.appendChild(body);
+
+      var side = document.createElement('div'); side.className = 'cm-side';
+      var rl = document.createElement('label');
+      rl.className = 'cm-radio' + (draft.main === m.id && m.selected ? ' on' : '');
+      var rb = document.createElement('input'); rb.type = 'radio'; rb.name = 'cm-main'; rb.checked = (draft.main === m.id && m.selected);
+      rb.disabled = !m.selected;
+      rb.title = m.selected ? '把 Codex 的主模型设为它' : '先勾选这个模型才能设为主模型';
+      rb.addEventListener('change', function () { if (m.selected) { draft.main = m.id; renderAll(); } });
+      rl.appendChild(rb);
+      var rlt = document.createElement('span'); rlt.textContent = '主模型'; rl.appendChild(rlt);
+      side.appendChild(rl);
+      row.appendChild(side);
+
+      listEl.appendChild(row);
+    });
+
+    var selected = draft.models.filter(function (m) { return m.selected; }).length;
+    $('count').textContent = '已勾选 ' + selected + ' / ' + draft.models.length + ' 个' + (filterText.trim() ? ' · 显示 ' + rows.length + ' 个' : '');
+    var note = $('note');
+    note.textContent = '思考档位来自桥的实测表；没勾的档位不会出现在 Codex 的选择器里。' +
+      '「保存并应用」会先存偏好（~/.workbuddy-bridge/codex-models.json），再把上面勾选的模型写进 Codex，并真的打一次桥做验证。' +
+      '不勾选主模型时，会把第一个勾选的模型设为主模型。';
+  }
+
+  function renderAll() { renderStatus(); renderList(); }
+
+  function load(showMsg) {
+    setMsg('读取中…');
+    return api('/api/codex-models').then(function (data) {
+      rebuildDraft(data);
+      renderAll();
+      setMsg('');
+    }).catch(function (err) {
+      setMsg('读取失败：' + err.message, 'err');
+    });
+  }
+
+  function save() {
+    if (busy || !draft) return;
+    var checked = draft.models.filter(function (m) { return m.selected; });
+    if (!checked.length) { setMsg('至少勾选一个模型', 'err'); return; }
+    var main = checked.some(function (m) { return m.id === draft.main; }) ? draft.main : checked[0].id;
+    var prefs = {};
+    draft.models.forEach(function (m) {
+      if (!m.reasoning || !m.measuredEfforts || !m.measuredEfforts.length) return;
+      prefs[m.id] = { efforts: m.efforts.slice(), defaultEffort: m.defaultEffort };
+    });
+    busy = true;
+    $('btn-save').disabled = true;
+    setMsg('正在写入 Codex 配置…');
+    api('/api/codex-models/apply', {
+      method: 'POST',
+      body: { models: checked.map(function (m) { return m.id; }), model: main, prefs: prefs },
+    }).then(function (res) {
+      if (res && res.ok === false) throw new Error(res.error || '写入失败');
+      var parts = [];
+      var cat = res && res.catalog;
+      if (cat) parts.push('新增 ' + (cat.added || []).length + ' 个、更新 ' + (cat.refreshed || []).length + ' 个、移除 ' + (cat.removed || []).length + ' 个');
+      else if (res && res.catalogSkipped) parts.push('目录未改动：' + res.catalogSkipped);
+      if (res && res.changed) parts.push('配置文件已写入');
+      if (res && res.auth) parts.push(res.auth.ok ? '桥验证通过' : ('桥验证失败：' + (res.auth.error || res.auth.message || '未知原因')));
+      return load().then(function () {
+        setMsg('已应用到 Codex' + (parts.length ? '：' + parts.join('；') : ''), 'ok');
+      });
+    }).catch(function (err) {
+      setMsg('保存失败：' + err.message, 'err');
+    }).then(function () {
+      busy = false;
+      $('btn-save').disabled = false;
+    });
+  }
+
+  $('search').addEventListener('input', function (e) { filterText = e.target.value || ''; renderList(); });
+  $('btn-all').addEventListener('click', function () {
+    if (!draft) return;
+    visibleModels().forEach(function (m) { m.selected = true; });
+    if (!draft.main) { var first = draft.models.filter(function (m) { return m.selected; })[0]; draft.main = first ? first.id : null; }
+    renderAll();
+  });
+  $('btn-none').addEventListener('click', function () {
+    if (!draft) return;
+    visibleModels().forEach(function (m) { m.selected = false; });
+    var first = draft.models.filter(function (m) { return m.selected; })[0];
+    draft.main = first ? first.id : null;
+    renderAll();
+  });
+  $('btn-reload').addEventListener('click', function () { load(true); });
+  $('btn-save').addEventListener('click', save);
+
+  load();
+})();
+</script>
+</body>
+</html>
