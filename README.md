@@ -1,6 +1,22 @@
-# WorkBuddy Codex 客户端
+# WorkBuddy Codex 客户端 — 把 WorkBuddy 积分接入 Codex
 
-把你自己 WorkBuddy 账号的模型额度，经本机回环桥（`127.0.0.1:8790`，OpenAI 兼容接口）接入 Codex / DeepSeek Harness 等任意 OpenAI 客户端。单文件 exe，内置 Node.js 运行时、本地桥、控制台（`127.0.0.1:8792`）与 Codex 模型管理页面，无需安装 Node.js 或 DSH。
+**在 Codex 里使用你自己 WorkBuddy 账号的积分/额度。** Windows 单文件 exe，免装 Node.js、免装 DSH，双击运行，在图形化页面里勾选模型、设默认、一键应用到 Codex（桌面版和 CLI 都可以）。
+
+`WorkBuddy` `Codex` `CodeBuddy` `OpenAI 兼容接口` `Responses API` `本地桥` `Windows 单文件`
+
+## 它解决什么问题
+
+WorkBuddy 的模型额度只能在 WorkBuddy 自己的界面里用，Codex 用不了。这个客户端在本机起一个回环桥（127.0.0.1:8790，OpenAI 兼容接口），把你自己账号的模型接进 Codex 的模型选择器，调用时照常扣你自己的 WorkBuddy 积分。
+
+适合：已经有 WorkBuddy 账号、想在 Codex 里用 DeepSeek / GLM / Kimi / MiniMax 等模型，又不想装 Node.js、不想手改 config.toml 的 Windows 用户。
+
+## 快速开始
+
+1. 到 Releases 下载 `WorkBuddy-Codex-客户端.zip`，解压到普通目录（桌面或 D:\WorkBuddy-Codex\）。
+2. 双击 `WorkBuddy-Codex.exe`（已登录 WorkBuddy 桌面版，或在控制台用插件登录授权）。
+3. 控制台打开「Codex 模型管理」，勾选模型、选默认、点「应用」，重启 Codex 即可在模型选择器里看到 WorkBuddy 模型。
+
+> 非官方项目，与腾讯、WorkBuddy、OpenAI 无关联。仅限个人自有账号本机互操作，严禁第三方账号汇聚、公网中转、转售。请遵守 WorkBuddy 服务条款，账号风险自负。exe 未购买代码签名证书，Windows 弹出「未知发布者」属正常提示。
 
 > **派生声明**：本项目基于 [Ianzhyh/workbuddy-to-dsh](https://github.com/Ianzhyh/workbuddy-to-dsh) v1.27.2（MIT）修改打包。上游及所有参考来源的署名见 [NOTICE.md](NOTICE.md)，许可证见 [LICENSE](LICENSE)。
 
