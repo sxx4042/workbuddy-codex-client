@@ -4,6 +4,10 @@
 
 `WorkBuddy` `Codex` `CodeBuddy` `OpenAI 兼容接口` `Responses API` `本地桥` `Windows 单文件`
 
+![客户端接入：一键把 WorkBuddy 模型写入 Codex 配置](docs/screenshot-client-access.png)
+
+![可用模型：60 个模型目录、倍率与上下文一览](docs/screenshot-models.png)
+
 ## 它解决什么问题
 
 WorkBuddy 的模型额度只能在 WorkBuddy 自己的界面里用，Codex 用不了。这个客户端在本机起一个回环桥（127.0.0.1:8790，OpenAI 兼容接口），把你自己账号的模型接进 Codex 的模型选择器，调用时照常扣你自己的 WorkBuddy 积分。
