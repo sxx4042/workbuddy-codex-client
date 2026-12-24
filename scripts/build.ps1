@@ -1,7 +1,11 @@
 ﻿# 构建 WorkBuddy-Codex 客户端（在仓库根目录运行：pwsh -File scripts\build.ps1）
-# 产物：payload.zip（内嵌资源）、dist\WorkBuddy-Codex.exe、dist\WorkBuddy-Codex-客户端.zip、dist\SHA256SUMS.txt
+# 产物：payload.zip（内嵌资源）、dist\WorkBuddy-Codex.exe、dist\WorkBuddy-Codex-<版本>.zip、dist\SHA256SUMS.txt
 # 前置：runtime\node.exe 已就位（没有就先跑 scripts\fetch-node.ps1）；Windows 自带 .NET Framework csc。
+param([string]$Version = '1.0.1-beta')
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($Version) -or $Version -notmatch '^[0-9A-Za-z._-]+$') {
+  throw "无效的发行版本号：$Version"
+}
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -41,13 +45,14 @@ $exe = Join-Path $dist 'WorkBuddy-Codex.exe'
   "$root\src\WorkBuddyCodex.cs"
 if ($LASTEXITCODE -ne 0) { throw "csc 编译失败 exit=$LASTEXITCODE" }
 
-# 3) 发行包：exe + 使用说明.txt
-$stage = Join-Path $dist 'WorkBuddy-Codex-客户端'
+# 3) 发行包：exe + 使用说明.txt（文件名带版本，避免不同版本在下载目录里互相覆盖）
+$stage = Join-Path $dist "WorkBuddy-Codex-$Version"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage | Out-Null
 Copy-Item $exe $stage
 Copy-Item (Join-Path $root 'docs\使用说明.txt') $stage
-$distZip = Join-Path $dist 'WorkBuddy-Codex-客户端.zip'
+$distZip = Join-Path $dist "WorkBuddy-Codex-$Version.zip"
+Get-ChildItem $dist -Filter 'WorkBuddy-Codex-*.zip' -File -ErrorAction SilentlyContinue | Remove-Item -Force
 if (Test-Path $distZip) { Remove-Item $distZip -Force }
 $zip2 = [System.IO.Compression.ZipFile]::Open($distZip, 'Create')
 try {
@@ -58,7 +63,7 @@ try {
 # 4) 校验和
 $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
 $zipHash = (Get-FileHash $distZip -Algorithm SHA256).Hash.ToLower()
-$sums = "WorkBuddy-Codex.exe  $exeHash`nWorkBuddy-Codex-客户端.zip  $zipHash`n"
+$sums = "WorkBuddy-Codex.exe  $exeHash`nWorkBuddy-Codex-$Version.zip  $zipHash`n"
 [System.IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), $sums, (New-Object System.Text.UTF8Encoding $false))
 Write-Host "exe sha256:  $exeHash"
 Write-Host "dist zip:    $distZip ($([math]::Round((Get-Item $distZip).Length/1MB,1)) MB)"

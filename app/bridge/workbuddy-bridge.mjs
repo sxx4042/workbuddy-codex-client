@@ -179,15 +179,60 @@ const APP_VERSION_FALLBACK = '5.9.3';
 const CLI_VERSION_FALLBACK = '2.165.0';
 const IDE_VERSION = process.env.WORKBUDDY_IDE_VERSION || '1.119.0';
 const IDE_NAME = process.env.WORKBUDDY_IDE_NAME || 'VSCode';
-/** 从本机桌面端读到的版本；探测失败保持空串，由 env / 回退值兜底。 */
-const desktopIdentity = { app: '', cli: '', exe: '' };
+/**
+ * 从本机桌面端读到的版本；探测失败保持空串，由 env / 回退值兜底。
+ *
+ * 国内版 WorkBuddy（cn / domestic）与国际版 WorkBuddy AI（global / overseas）
+ * 是两个独立安装：5.13.2 与 5.12.5 的 UA / X-IDE-Version / SDK channelId 都不同。
+ * 身份必须跟着**当前账号地区**走（切号后自动切换），不能谁先被扫到就固定用谁。
+ */
+const desktopIdentities = {
+  cn: { app: '', cli: '', exe: '' },
+  global: { app: '', cli: '', exe: '' },
+};
+/** 当前设备令牌/身份地区：'cn' | 'global'。resolveAuth 后按账号更新。 */
+let activeDeviceRegion = 'cn';
 
-function appVersion() {
-  return APP_VERSION_ENV || desktopIdentity.app || APP_VERSION_FALLBACK;
+function deviceRegionKey(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'global' || s === 'intl' || s === 'overseas' || s === 'international') return 'global';
+  if (s === 'cn' || s === 'domestic' || s === 'china') return 'cn';
+  return '';
+}
+function normalizeDeviceRegion(raw) {
+  return deviceRegionKey(raw) || activeDeviceRegion;
+}
+/** 账号/地区名/URL → 'cn' | 'global'；无法判断返回 ''。 */
+function deviceRegionOfAuth(authOrRegion) {
+  if (typeof authOrRegion === 'string') {
+    const direct = deviceRegionKey(authOrRegion);
+    if (direct) return direct;
+    const s = authOrRegion.toLowerCase();
+    if (/workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/.test(s)) return 'global';
+    if (/workbuddy\.cn|codebuddy\.cn|copilot\.tencent\.com/.test(s)) return 'cn';
+    return '';
+  }
+  if (!authOrRegion || typeof authOrRegion !== 'object') return '';
+  const explicit = deviceRegionKey(authOrRegion.region);
+  if (explicit) return explicit;
+  const domain = String(authOrRegion.domain || '').toLowerCase();
+  if (domain) {
+    return /workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/.test(domain) ? 'global' : 'cn';
+  }
+  const endpoint = String(authOrRegion.endpoint || '').toLowerCase();
+  if (/workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/.test(endpoint)) return 'global';
+  if (/workbuddy\.cn|codebuddy\.cn|copilot\.tencent\.com/.test(endpoint)) return 'cn';
+  return '';
 }
 
-function cliVersion() {
-  return CLI_VERSION_ENV || desktopIdentity.cli || CLI_VERSION_FALLBACK;
+function appVersion(region) {
+  const r = normalizeDeviceRegion(region);
+  return APP_VERSION_ENV || (r === 'global' ? desktopIdentities.global.app : desktopIdentities.cn.app) || APP_VERSION_FALLBACK;
+}
+
+function cliVersion(region) {
+  const r = normalizeDeviceRegion(region);
+  return CLI_VERSION_ENV || (r === 'global' ? desktopIdentities.global.cli : desktopIdentities.cn.cli) || CLI_VERSION_FALLBACK;
 }
 const CHAT_PATH = '/v2/chat/completions';
 /**
@@ -1406,38 +1451,113 @@ const log = (...a) => { if (LOG) console.error(`[${new Date().toISOString()}]`, 
  * `X-Device-Token`；没有这个头时 CN 账号会被上游先放行一次再吊销整条会话。
  * 取不到（未装桌面端 / SDK 不兼容 / 超时）时静默退回旧行为，不影响桥启动。
  */
-const deviceTokenProvider = createTuringDeviceTokenProvider({
-  env: process.env,
-  log: (msg) => log(msg),
-  defaultProductVersion: () => appVersion(),
-  /*
-   * 从 WorkBuddy 安装目录的 product.json / cli/package.json 反推桌面端与 CLI 版本：
-   * 即使登录文件是明文（不需要读 AtRest 密钥 → 未触发 exe 版本探测）或只用插件登录，
-   * 出站 UA / X-IDE-Version 也跟随本机真实版本，而不是回退到 5.9.3 / 2.165.0。
-   * 显式 WORKBUDDY_APP_VERSION / WORKBUDDY_CLI_VERSION 仍优先（appVersion() 先读 env）。
-   */
-  onSdkDiscovered: (meta) => {
+/**
+ * 从某地区 SDK 的产物反推该地区的桌面端/CLI 版本。
+ * 显式 WORKBUDDY_APP_VERSION / WORKBUDDY_CLI_VERSION 仍优先（appVersion() 先读 env）。
+ */
+function noteDiscoveredDesktopIdentity(region, meta) {
+  try {
+    const slot = desktopIdentities[region === 'global' ? 'global' : 'cn'];
+    if (!slot) return;
+    const appV = safeVersion(String(meta?.productVersion || ''), '');
+    const cliV = safeVersion(String(meta?.cliVersion || ''), '');
+    if (appV) slot.app = appV;
+    if (cliV) slot.cli = cliV;
+    if (meta?.dir) slot.exe = meta.dir;
+    if (appV || cliV) {
+      log('desktop identity', `${region}: from Turing SDK layout: app ${slot.app || '(unknown)'} / cli ${slot.cli || '(unknown)'}`);
+    }
+  } catch { /* 身份反推失败不影响取 token */ }
+}
+
+/*
+ * 每个地区一个提供器，绑定该地区的 SDK：
+ *   cn     → 国内 WorkBuddy（5.13.2，channelId 109144，domestic）
+ *   global → 国际 WorkBuddy AI（5.12.5，channelId 400111，overseas）
+ * 同时只会预热/刷新当前账号地区的那个；切号时旧地区 pause()、新地区 resume()，
+ * 不会同时用两个客户端身份签设备令牌。
+ */
+const deviceTokenProviders = {
+  cn: createTuringDeviceTokenProvider({
+    env: process.env,
+    log: (msg) => log(msg),
+    requireVariant: 'domestic',
+    defaultProductVersion: () => appVersion('cn'),
+    onSdkDiscovered: (meta) => noteDiscoveredDesktopIdentity('cn', meta),
+  }),
+  global: createTuringDeviceTokenProvider({
+    env: process.env,
+    log: (msg) => log(msg),
+    requireVariant: 'overseas',
+    defaultProductVersion: () => appVersion('global'),
+    onSdkDiscovered: (meta) => noteDiscoveredDesktopIdentity('global', meta),
+  }),
+};
+function deviceRegionLabel(region) {
+  return region === 'global' ? 'global/overseas (WorkBuddy AI)' : 'cn/domestic (WorkBuddy)';
+}
+function warmUpDeviceToken(region = activeDeviceRegion) {
+  const target = normalizeDeviceRegion(region);
+  for (const r of ['cn', 'global']) {
+    const p = deviceTokenProviders[r];
     try {
-      const appV = safeVersion(String(meta?.productVersion || ''), '');
-      const cliV = safeVersion(String(meta?.cliVersion || ''), '');
-      if (appV && !desktopIdentity.app) desktopIdentity.app = appV;
-      if (cliV && !desktopIdentity.cli) desktopIdentity.cli = cliV;
-      if (meta?.dir && !desktopIdentity.exe) desktopIdentity.exe = meta.dir;
-      if (appV || cliV) {
-        log('desktop identity', `from Turing SDK layout: app ${desktopIdentity.app || '(unknown)'} / cli ${desktopIdentity.cli || '(unknown)'}`);
-      }
-    } catch { /* 身份反推失败不影响取 token */ }
-  },
-});
-/** 同步读当前缓存 token 组成的头（发给上游的所有请求都带）。 */
-function deviceTokenHeaders() {
-  const t = deviceTokenProvider.peek();
+      if (r === target) p.resume?.();
+      else p.pause?.();
+    } catch { /* 预热/暂停失败不影响请求 */ }
+  }
+}
+/** resolveAuth 后调用：账号地区变化时切设备令牌提供器并预热对应地区。 */
+function noteDeviceRegion(authOrRegion) {
+  const region = deviceRegionOfAuth(authOrRegion);
+  if (!region) return activeDeviceRegion;
+  if (region !== activeDeviceRegion) {
+    activeDeviceRegion = region;
+    log('device region', `switched to ${deviceRegionLabel(region)}`);
+    warmUpDeviceToken(region);
+  }
+  return activeDeviceRegion;
+}
+function deviceTokenProviderFor(authOrRegion) {
+  const region = deviceRegionOfAuth(authOrRegion) || activeDeviceRegion;
+  return deviceTokenProviders[region === 'global' ? 'global' : 'cn'];
+}
+/** 同步读当前账号地区缓存 token 组成的头（发给上游的所有请求都带）。 */
+function deviceTokenHeaders(authOrRegion) {
+  const t = deviceTokenProviderFor(authOrRegion).peek();
   return t ? { 'X-Device-Token': t } : {};
 }
-/** 发请求前确保 token 已就绪：有缓存立刻返回；冷启动最多等 budgetMs（超时不阻塞请求）。 */
-async function ensureDeviceToken(budgetMs = 5000) {
-  if (!deviceTokenProvider.enabled) return '';
-  try { return await deviceTokenProvider.ensure(budgetMs); } catch { return ''; }
+/**
+ * 发请求前确保对应地区的 token 就绪：有缓存立刻返回；冷启动最多等 budgetMs
+ *（超时不阻塞请求）。不传 authOrRegion 时跟随当前账号地区 activeDeviceRegion。
+ */
+async function ensureDeviceToken(budgetMs = 5000, authOrRegion) {
+  const p = deviceTokenProviderFor(authOrRegion);
+  if (!p.enabled) return '';
+  try { return await p.ensure(budgetMs); } catch { return ''; }
+}
+/** /health 只给本机管理钥匙看：当前地区状态 + 两地区诊断（都不含 token 本身）。 */
+function deviceTokenStatus() {
+  return {
+    region: activeDeviceRegion,
+    ...deviceTokenProviderFor(activeDeviceRegion).status(),
+    byRegion: {
+      cn: deviceTokenProviders.cn.status(),
+      global: deviceTokenProviders.global.status(),
+    },
+  };
+}
+/** 从已构造的请求头/URL 判断应该用哪个地区的设备令牌（上游主链路兜底）。 */
+function deviceRegionForRequest(headers, endpointUrl) {
+  const h = headers || {};
+  const fromAuth = deviceRegionOfAuth({
+    domain: h['X-Domain'] || '',
+    endpoint: endpointUrl || '',
+  });
+  if (fromAuth) return fromAuth;
+  const product = String(h['X-Client-Product'] || '');
+  if (/workbuddy\s*ai/i.test(product)) return 'global';
+  if (product) return 'cn';
+  return deviceRegionOfAuth([h.Origin, h.Referer, endpointUrl].filter(Boolean).join(' '));
 }
 
 // ── At-rest credential opener (WorkBuddy desktop 5.6.0+) ─────────────────
@@ -2274,20 +2394,34 @@ function detectDesktopVersionsFromExe(exe) {
   ])];
   let app = '';
   let cli = '';
+  let productIsOverseas = false;
   for (const dir of resourceDirs) {
     const manifest = readJsonSafe(join(dir, 'install-manifest.json'))
       || readJsonSafe(join(dir, 'resources', 'install-manifest.json'));
     const cliPkg = readJsonSafe(join(dir, 'app.asar.unpacked', 'cli', 'package.json'))
       || readJsonSafe(join(dir, 'resources', 'app.asar.unpacked', 'cli', 'package.json'));
+    const product = readJsonSafe(join(dir, 'app.asar.unpacked', 'cli', 'product.json'))
+      || readJsonSafe(join(dir, 'resources', 'app.asar.unpacked', 'cli', 'product.json'));
     app = app || safeVersion(String(manifest?.appVersion || ''), '');
     cli = cli || safeVersion(String(cliPkg?.version || ''), '');
+    if (product?.isOversea === true || /workbuddy\s*ai/i.test(String(product?.productName || product?.applicationName || ''))) {
+      productIsOverseas = true;
+    }
     if (app || cli) break;
   }
   if (!app && !cli) return;
-  desktopIdentity.app = app;
-  desktopIdentity.cli = cli;
-  desktopIdentity.exe = exe;
-  log('desktop identity', `app ${app || '(unknown)'} / cli ${cli || '(unknown)'}`);
+  /*
+   * 扫描器目前可能先命中任一安装（本机两版并存）。版本不能写进一个全局槽，
+   * 否则国际版 exe 会把 CN 账号的 UA 刷成 5.12.5。按安装路径 / product.json
+   * 判地区，各写各的槽；SDK 发现时还会再精确同步一次。
+   */
+  const normalized = String(exe).replace(/\\/g, '/');
+  const region = productIsOverseas || /workbuddy[\s_-]*ai(?:\/|$|[^a-z])|workbuddyai/i.test(normalized) ? 'global' : 'cn';
+  const slot = desktopIdentities[region];
+  slot.app = app;
+  slot.cli = cli;
+  slot.exe = exe;
+  log('desktop identity', `${region}: app ${app || '(unknown)'} / cli ${cli || '(unknown)'}`);
 }
 
 /**
@@ -5293,6 +5427,8 @@ function identityKeyOf(auth) {
   ].join('\u0000');
 }
 function noteAuthIdentity(auth) {
+  // 设备令牌 / UA 版本都要跟着当前生效账号的地区走（池内换号 / 切 active 都经过这里）。
+  noteDeviceRegion(auth);
   const key = identityKeyOf(auth);
   if (key === authIdentity.key) return;
   const previous = authIdentity.key;
@@ -5610,7 +5746,7 @@ function safeVersion(raw, fallback) {
 }
 
 function pluginClientVersion(region) {
-  return (region === 'global' ? PLUGIN_APP_VERSION_GLOBAL : PLUGIN_APP_VERSION_CN) || appVersion();
+  return (region === 'global' ? PLUGIN_APP_VERSION_GLOBAL : PLUGIN_APP_VERSION_CN) || appVersion(region === 'global' ? 'global' : 'cn');
 }
 
 /**
@@ -5619,9 +5755,10 @@ function pluginClientVersion(region) {
  * 特征（#516 12-20 的对照里这类 CN 身份被上游成批吊销），因此统一跟随本机客户端版本。
  */
 function officialUaForRegion(region) {
-  const v = appVersion();
-  const platform = region === 'global' ? 'WorkBuddy AI' : 'WorkBuddy';
-  return `WorkBuddy/${v} ${platform}/${v} CLI/${cliVersion()}`;
+  const r = region === 'global' ? 'global' : 'cn';
+  const v = appVersion(r);
+  const platform = r === 'global' ? 'WorkBuddy AI' : 'WorkBuddy';
+  return `WorkBuddy/${v} ${platform}/${v} CLI/${cliVersion(r)}`;
 }
 
 function loginUserAgent(region = 'cn') {
@@ -5629,9 +5766,10 @@ function loginUserAgent(region = 'cn') {
 }
 
 function pluginUserAgent(region) {
-  const v = pluginClientVersion(region);
-  const platform = region === 'global' ? 'WorkBuddy AI' : 'WorkBuddy';
-  return `WorkBuddy/${v} ${platform}/${v} CLI/${cliVersion()}`;
+  const r = deviceRegionKey(region) || 'cn';
+  const v = pluginClientVersion(r);
+  const platform = r === 'global' ? 'WorkBuddy AI' : 'WorkBuddy';
+  return `WorkBuddy/${v} ${platform}/${v} CLI/${cliVersion(r)}`;
 }
 
 function pluginCatalogUserAgent(region) {
@@ -5665,8 +5803,8 @@ function loginHeaders(origin, token) {
     'User-Agent': loginUserAgent(region),
     'X-IDE-Type': 'WorkBuddy',
     'X-IDE-Name': 'WorkBuddy',
-    'X-IDE-Version': appVersion(),
-    'X-Product-Version': appVersion(),
+    'X-IDE-Version': appVersion(region),
+    'X-Product-Version': appVersion(region),
     'X-Product': 'WorkBuddy',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
@@ -5674,13 +5812,14 @@ function loginHeaders(origin, token) {
 
 /**
  * @param {string} url
- * @param {{ method?: string, headers?: Record<string, string>, body?: string, timeoutMs?: number }} init
+ * @param {{ method?: string, headers?: Record<string, string>, body?: string, timeoutMs?: number, region?: 'cn'|'global' }} init
  */
-async function loginJson(url, { method = 'GET', headers = {}, body, timeoutMs = 30000 }) {
-  await ensureDeviceToken(5000);
+async function loginJson(url, { method = 'GET', headers = {}, body, timeoutMs = 30000, region }) {
+  const tokenTarget = region || headers['X-Domain'] || headers.Origin || url;
+  await ensureDeviceToken(5000, tokenTarget);
   const res = await fetch(url, {
     method,
-    headers: { ...headers, ...deviceTokenHeaders() },
+    headers: { ...headers, ...deviceTokenHeaders(tokenTarget) },
     ...(body === undefined ? {} : { body }),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -5724,7 +5863,7 @@ async function startDeviceLogin(region) {
   const cfg = loginRegionConfig(region);
   const url = `${cfg.loginBase}/v2/plugin/auth/state?platform=workbuddy`;
   const { res, text, parsed } = await loginJson(url, {
-    method: 'POST', headers: loginHeaders(cfg.origin), body: '{}',
+    method: 'POST', headers: loginHeaders(cfg.origin), body: '{}', region: cfg.region,
   });
   if (!res.ok || !parsed || parsed.code !== 0 || !parsed.data?.state || !parsed.data?.authUrl) {
     throw new Error(`login state rejected: HTTP ${res.status} ${shortError(parsed?.msg || text, 200)}`);
@@ -5762,7 +5901,7 @@ async function pollDeviceLogin(state) {
   const cfg = loginRegionConfig(entry.region);
   const { res, text, parsed } = await loginJson(
     `${cfg.loginBase}/v2/plugin/auth/token?state=${encodeURIComponent(state)}`,
-    { method: 'GET', headers: loginHeaders(cfg.origin) },
+    { method: 'GET', headers: loginHeaders(cfg.origin), region: cfg.region },
   );
   const code = parsed?.code;
   const msg = String(parsed?.msg || '');
@@ -5779,7 +5918,7 @@ async function pollDeviceLogin(state) {
   // 账号身份：上游每次调用都要 uid；拿不到就当作失败，避免写一条不可用的凭据
   const acct = await loginJson(
     `${cfg.loginBase}/v2/plugin/login/account?state=${encodeURIComponent(state)}`,
-    { method: 'GET', headers: loginHeaders(cfg.origin, accessToken) },
+    { method: 'GET', headers: loginHeaders(cfg.origin, accessToken), region: cfg.region },
   );
   const account = acct.parsed?.code === 0 ? (acct.parsed.data || {}) : {};
   const uid = typeof account.uid === 'string' ? account.uid : '';
@@ -5921,7 +6060,7 @@ async function doRefreshAuth(auth) {
     refreshFilePrint = `${st.mtimeMs}:${st.size}`;
   } catch { /* 文件读不到就不做指纹比对，交给下一次 readStoredAuth */ }
   try {
-    await ensureDeviceToken(5000);
+    await ensureDeviceToken(5000, auth);
     /*
    * 桌面凭据续期走和插件不同的协议：上游刷新端点不读 Authorization 里的 refresh token
    * （那样会回 10001:refreshToken is empty），而是读 `X-Refresh-Token` 头；
@@ -5939,7 +6078,7 @@ async function doRefreshAuth(auth) {
         Authorization: `Bearer ${auth.refresh}`,
         'X-Refresh-Token': auth.refresh,
         'X-Auth-Refresh-Source': refreshRegion === 'cn' ? 'workbuddy' : 'plugin',
-        ...deviceTokenHeaders(),
+        ...deviceTokenHeaders(auth),
         ...(auth.userId ? { 'X-User-Id': auth.userId } : {}),
       },
       signal: AbortSignal.timeout(8000),
@@ -6154,7 +6293,7 @@ async function doRefreshPluginAuth(auth) {
   };
   const rtFp = refreshFingerprint(auth.refresh);
   const { res, parsed } = await loginJson(`${auth.endpoint}/v2/plugin/auth/token/refresh`, {
-    method: 'POST', headers, body: '{}', timeoutMs: 15000,
+    method: 'POST', headers, body: '{}', timeoutMs: 15000, region,
   });
   const inner = parsed?.data?.data ?? parsed?.data;
   // 协议层 code 非 0 视为失败（即使响应里夹带 data.accessToken 也不认）
@@ -7072,13 +7211,14 @@ function isConversationIdFieldRejected(parsed, text) {
 
 /** 官方客户端的平台段：国内 `WorkBuddy`，国际 `WorkBuddy AI`（错写会触发 11140）。 */
 function officialPlatform(auth) {
-  return upstreamRegion(auth) === 'cn' ? 'WorkBuddy' : 'WorkBuddy AI';
+  return (deviceRegionOfAuth(auth) || 'cn') === 'cn' ? 'WorkBuddy' : 'WorkBuddy AI';
 }
 
 /** 产品配置/目录通道的官方 UA：`WorkBuddy/<app> <platform>/<app> CLI/<cli>`。 */
 function officialAppUserAgent(auth) {
-  const version = appVersion();
-  return `WorkBuddy/${version} ${officialPlatform(auth)}/${version} CLI/${cliVersion()}`;
+  const region = deviceRegionOfAuth(auth) || 'cn';
+  const version = appVersion(region);
+  return `WorkBuddy/${version} ${officialPlatform(auth)}/${version} CLI/${cliVersion(region)}`;
 }
 
 /**
@@ -7102,23 +7242,24 @@ function officialChatUserAgent(auth) {
  * @returns {Record<string, string>}
  */
 function identityHeaders(auth, flow, legacy) {
+  const region = deviceRegionOfAuth(auth) || 'cn';
   if (legacy) {
     return {
       'X-Agent-Intent': 'craft',
       'X-IDE-Type': IDE_NAME,
       'X-IDE-Name': IDE_NAME,
       'X-IDE-Version': IDE_VERSION,
-      'X-Product-Version': appVersion(),
+      'X-Product-Version': appVersion(region),
       'X-Product': 'SaaS',
-      'User-Agent': `${IDE_NAME}/${IDE_VERSION} CodeBuddy/${appVersion()}`,
+      'User-Agent': `${IDE_NAME}/${IDE_VERSION} CodeBuddy/${appVersion(region)}`,
     };
   }
-  const version = appVersion();
+  const version = appVersion(region);
   return {
     'X-Agent-Purpose': 'conversation',
     'X-Agent-Intent': 'craft',
     'X-CodeBuddy-Request': '1',
-    'Accept-Language': upstreamRegion(auth) === 'cn' ? 'zh-CN' : 'en-US',
+    'Accept-Language': region === 'cn' ? 'zh-CN' : 'en-US',
     'X-IDE-Type': 'WorkBuddy',
     'X-IDE-Name': 'WorkBuddy',
     'X-IDE-Version': version,
@@ -7143,7 +7284,7 @@ function buildHeaders(auth, model, conversationId, { flow = 'chat', legacy = LEG
     'Content-Type': 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
     ...identityHeaders(auth, flow, legacy),
-    ...deviceTokenHeaders(),
+    ...deviceTokenHeaders(auth),
     'X-Env-ID': 'production',
     'X-Domain': auth.domain,
     'X-Request-ID': messageId,
@@ -7238,7 +7379,7 @@ function buildCatalogHeaders(auth) {
     'X-IDE-Version': pluginClientVersion(region),
     'X-Product-Version': pluginClientVersion(region),
     'X-Product': 'WorkBuddy',
-    ...deviceTokenHeaders(),
+    ...deviceTokenHeaders(auth),
     // 目录同样是鉴权请求：漏了它会让插件来源永远拿不到模型列表（401）。
     ...(auth.access ? { Authorization: `Bearer ${auth.access}` } : {}),
   };
@@ -7285,7 +7426,7 @@ function searchVersionFor(auth) {
   if (auth?.source === 'plugin') {
     return pluginClientVersion(auth.region === 'global' ? 'global' : 'cn');
   }
-  return appVersion();
+  return appVersion(deviceRegionOfAuth(auth) || 'cn');
 }
 
 // ── Miora 媒体生成（视频：text/frame/reference；图片：generate/edit）──────
@@ -7940,7 +8081,7 @@ function buildSearchHeaders(auth, conversationId) {
     'X-IDE-Version': version,
     'X-Request-Trace-Id': traceId,
     traceparent: `00-${traceId}-${traceId.slice(0, 16)}-01`,
-    ...deviceTokenHeaders(),
+    ...deviceTokenHeaders(auth),
   };
   const userId = auth.userId || auth.uid;
   if (userId) h['X-User-Id'] = userId;
@@ -7980,12 +8121,12 @@ async function searchUpstream(auth, requestBody, conversationId, clientSignal) {
     const timeoutSignal = AbortSignal.timeout(remaining);
     const signal = combineAbortSignals([clientSignal, timeoutSignal]);
     try {
-      await ensureDeviceToken(5000);
+      await ensureDeviceToken(5000, a);
       const res = await fetch(endpointFor(a), {
         method: 'POST',
         // 与 WorkBuddy 客户端一致：允许网关做同站重定向（例如区域入口跳转）。
         redirect: 'follow',
-        headers: { ...buildSearchHeaders(a, conversationId), ...deviceTokenHeaders() },
+        headers: { ...buildSearchHeaders(a, conversationId), ...deviceTokenHeaders(a) },
         body: JSON.stringify(requestBody),
         signal,
       });
@@ -8252,7 +8393,9 @@ function anthropicSearchMessage(model, search, query) {
  * res.body.getReader() 由下面的 shim 补齐）。
  */
 async function upstreamRequest(endpointUrl, { headers, body, signal }) {
-  await ensureDeviceToken(5000);
+  // 以本次请求实际携带的账号/URL 为准（而不是某个全局“最后账号”），保证池内换区/换号时令牌匹配。
+  const deviceRegion = deviceRegionForRequest(headers, endpointUrl);
+  await ensureDeviceToken(5000, deviceRegion);
   const url = new URL(endpointUrl);
   const doRequest = url.protocol === 'https:' ? httpsRequest : httpRequest;
   /*
@@ -8261,7 +8404,7 @@ async function upstreamRequest(endpointUrl, { headers, body, signal }) {
    * 大上下文（实测单次 40 万 token）下这是每个请求都要付一次的固定成本。
    */
   const payloadLength = body === undefined ? 0 : Buffer.byteLength(body);
-  const finalHeaders = { ...headers, ...deviceTokenHeaders(), 'Content-Length': String(payloadLength) };
+  const finalHeaders = { ...headers, ...deviceTokenHeaders(deviceRegion), 'Content-Length': String(payloadLength) };
   return new Promise((resolve, reject) => {
     let settled = false;
     let queueTimer = null;
@@ -9027,7 +9170,7 @@ async function refreshPoolCredential(cred, region) {
   const run = (async () => {
     const refreshRegion = (region || cred.region) === 'global' ? 'plugin' : 'workbuddy';
     try {
-      await ensureDeviceToken(5000);
+      await ensureDeviceToken(5000, region || cred.region);
       const res = await fetch(`${cred.endpoint}/v2/plugin/auth/token/refresh`, {
         method: 'POST',
         headers: {
@@ -9036,7 +9179,7 @@ async function refreshPoolCredential(cred, region) {
           'User-Agent': officialUaForRegion((region || cred.region) === 'global' ? 'global' : 'cn'),
           'X-Refresh-Token': cred.refresh,
           'X-Auth-Refresh-Source': refreshRegion,
-          ...deviceTokenHeaders(),
+          ...deviceTokenHeaders(region || cred.region),
           ...(cred.uid ? { 'X-User-Id': String(cred.uid) } : {}),
           ...(cred.enterpriseId ? { 'X-Enterprise-Id': cred.enterpriseId } : {}),
         },
@@ -14796,10 +14939,10 @@ function refreshBusyLevels({ force = false } = {}) {
   busyRefreshing = (async () => {
     let auth = await resolveAuth();
     const doFetch = async (path, { body }) => {
-      await ensureDeviceToken(5000);
+      await ensureDeviceToken(5000, auth);
       let res = await fetch(`${auth.endpoint}${path}`, {
         method: 'POST',
-        headers: { ...buildCatalogHeaders(auth), ...deviceTokenHeaders() },
+        headers: { ...buildCatalogHeaders(auth), ...deviceTokenHeaders(auth) },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(BUSY_TIMEOUT_MS),
       });
@@ -14810,7 +14953,7 @@ function refreshBusyLevels({ force = false } = {}) {
           auth = refreshed;
           res = await fetch(`${auth.endpoint}${path}`, {
             method: 'POST',
-            headers: { ...buildCatalogHeaders(auth), ...deviceTokenHeaders() },
+            headers: { ...buildCatalogHeaders(auth), ...deviceTokenHeaders(auth) },
             body: JSON.stringify(body),
             signal: AbortSignal.timeout(BUSY_TIMEOUT_MS),
           });
@@ -15090,10 +15233,10 @@ async function fetchCatalog(generation = catalogGeneration) {
     for (const path of catalogPathsFor()) {
       try {
         const doFetch = async () => {
-          await ensureDeviceToken(5000);
+          await ensureDeviceToken(5000, auth);
           return fetch(`${auth.endpoint}${path}`, {
             // 用外层 auth：刷新/同账号接管后会更新它；旧 auth 会继续 401。
-            headers: { ...buildCatalogHeaders(auth), ...deviceTokenHeaders() },
+            headers: { ...buildCatalogHeaders(auth), ...deviceTokenHeaders(auth) },
             signal: AbortSignal.timeout(8000),
           });
         };
@@ -15236,9 +15379,9 @@ async function fetchCatalog(generation = catalogGeneration) {
      */
     if (auth.source === 'plugin' && PLUGIN_IDENTITY !== 'vscode') {
       try {
-        await ensureDeviceToken(5000);
+        await ensureDeviceToken(5000, auth);
         const res = await fetch(`${auth.endpoint}/v3/config`, {
-          headers: { ...buildHeaders(auth, '', '', { flow: 'catalog' }), ...deviceTokenHeaders() },
+          headers: { ...buildHeaders(auth, '', '', { flow: 'catalog' }), ...deviceTokenHeaders(auth) },
           signal: AbortSignal.timeout(8000),
         });
         if (res.ok) {
@@ -15710,10 +15853,10 @@ function billingHeaders(auth) {
     'User-Agent': officialAppUserAgent(auth),
     'X-IDE-Type': 'WorkBuddy',
     'X-IDE-Name': 'WorkBuddy',
-    'X-IDE-Version': appVersion(),
+    'X-IDE-Version': appVersion(deviceRegionOfAuth(auth) || 'cn'),
     'X-Product': 'WorkBuddy',
     'X-Requested-With': 'XMLHttpRequest',
-    ...deviceTokenHeaders(),
+    ...deviceTokenHeaders(auth),
     ...(auth.userId ? { 'X-User-Id': auth.userId } : {}),
     ...(auth.enterpriseId ? { 'X-Enterprise-Id': auth.enterpriseId } : {}),
   };
@@ -15727,7 +15870,7 @@ function billingHeaders(auth) {
  * 宽裕一点就把提交路径也拖成 15 秒。
  */
 async function billingPost(auth, path, body = {}, { timeoutMs = 15000 } = {}) {
-  await ensureDeviceToken(5000);
+  await ensureDeviceToken(5000, auth);
   const res = await fetch(`${billingBase(auth)}${path}`, {
     method: 'POST',
     headers: billingHeaders(auth),
@@ -16637,7 +16780,7 @@ const roundCredits = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100
  * @returns {Promise<{total:number, packages:Array<{packageCode:string, remain:number, size:number}>, subscriptionName:string}>}
  */
 async function fetchQuotaSummary(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
-  await ensureDeviceToken(5000);
+  await ensureDeviceToken(5000, auth);
   const res = await fetch(`${billingBase(auth)}/billing/meter/get-user-resource-summary`, {
     method: 'POST',
     headers: billingHeaders(auth),
@@ -16733,7 +16876,7 @@ async function fetchQuota(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
     + ` ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   const now = new Date();
 
-  await ensureDeviceToken(5000);
+  await ensureDeviceToken(5000, auth);
   const res = await fetch(`${billingBase(auth)}/v2/billing/meter/get-user-resource`, {
     method: 'POST',
     headers: {
@@ -16744,7 +16887,7 @@ async function fetchQuota(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
       'X-IDE-Type': 'WorkBuddy',
       'X-IDE-Name': 'WorkBuddy',
       'X-Product': 'WorkBuddy',
-      ...deviceTokenHeaders(),
+      ...deviceTokenHeaders(auth),
       ...(auth.userId ? { 'X-User-Id': auth.userId } : {}),
       ...(auth.enterpriseId ? { 'X-Enterprise-Id': auth.enterpriseId } : {}),
     },
@@ -18055,7 +18198,7 @@ async function handleRequest(req, res) {
          */
         renewal: { ...renewalState },
         /* 设备令牌状态（仅本机管理钥匙可见；不含 token 本身，只含来源/长度/时间/错误）。 */
-        ...(isLocalCaller ? { deviceToken: deviceTokenProvider.status() } : {}),
+        ...(isLocalCaller ? { deviceToken: deviceTokenStatus() } : {}),
       });
     }
 
@@ -20582,7 +20725,7 @@ server.listen(PORT, HOST, async () => {
   loadAccountHealth();
   startPoolRefreshTimer();
   // 设备令牌后台预热：首请求前尽量就绪（失败会按退避重试，不阻塞启动/请求）。
-  deviceTokenProvider.warmUp();
+  warmUpDeviceToken(activeDeviceRegion);
   // 启动即扫描存档 + 监听登录目录变化：客户端换号会原地覆盖同名登录文件，
   // 必须赶在覆盖之前把旧账号的原始字节留下来。
   startLoginArchiveGuard();

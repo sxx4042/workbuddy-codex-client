@@ -240,21 +240,40 @@ export function discoverTuringSdk(opts = {}) {
   const readdir = opts.readdir || readdirSync;
   const joinFn = opts.join || join;
   const helpers = { exists, readFile, readdir, join: joinFn };
+  /*
+   * 本机可以同时装着国内版 WorkBuddy（domestic / 109144）与国际版 WorkBuddy AI
+   * （overseas / 400111）。调用方（桥）按当前账号地区传入 requireVariant，只接受
+   * 同地区的 SDK；否则「第一个找到的」会跨地区签设备令牌，上游会吊销会话。
+   */
+  const requiredVariant = opts.requireVariant === 'domestic' || opts.requireVariant === 'overseas'
+    ? opts.requireVariant
+    : '';
 
   const explicitRaw = String(env.WORKBUDDY_TURING_SDK_DIR || '').trim();
   if (explicitRaw) {
     const triedExplicit = [];
     const direct = [explicitRaw, ...sdkCandidatesForRoot(explicitRaw, helpers)];
     const candidates = direct.filter((dir, idx) => dir && direct.indexOf(dir) === idx);
+    const wrongVariant = [];
     // 显式给的可能是 turing-sdk 目录本身，也可能是安装根目录（如 ...\App\WB\CN），两种都试。
     for (const dir of candidates) {
       triedExplicit.push(dir);
       const meta = buildSdkMeta(dir, helpers);
-      if (meta) return { sdk: meta, error: '', tried: triedExplicit };
+      if (!meta) continue;
+      if (requiredVariant) {
+        const actual = meta.variant || meta.expectedVariant || '';
+        if (actual && actual !== requiredVariant) {
+          wrongVariant.push(`${dir}（variant=${actual}，需要 ${requiredVariant}）`);
+          continue;
+        }
+      }
+      return { sdk: meta, error: '', tried: triedExplicit };
     }
     return {
       sdk: null,
-      error: `WORKBUDDY_TURING_SDK_DIR 指向的目录不是可用的 Turing SDK：${explicitRaw}`,
+      error: wrongVariant.length
+        ? `WORKBUDDY_TURING_SDK_DIR 指向的 Turing SDK 地区不匹配（需要 ${requiredVariant} 版）：${wrongVariant.join('；')}`
+        : `WORKBUDDY_TURING_SDK_DIR 指向的目录不是可用的 Turing SDK：${explicitRaw}`,
       tried: triedExplicit,
     };
   }
@@ -272,6 +291,13 @@ export function discoverTuringSdk(opts = {}) {
       tried.push(dir);
       const meta = buildSdkMeta(dir, helpers);
       if (!meta) continue;
+      if (requiredVariant) {
+        const actual = meta.variant || meta.expectedVariant || '';
+        if (actual !== requiredVariant) {
+          mismatches.push(`${dir}（variant=${actual || 'unknown'}，需要 ${requiredVariant}）`);
+          continue;
+        }
+      }
       if (meta.variant && meta.expectedVariant && meta.variant !== meta.expectedVariant) {
         mismatches.push(`${dir}（variant=${meta.variant}，期望 ${meta.expectedVariant}）`);
         continue;
@@ -282,8 +308,12 @@ export function discoverTuringSdk(opts = {}) {
   return {
     sdk: null,
     error: mismatches.length
-      ? `找到的 Turing SDK 与安装版本不匹配：${mismatches.join('；')}`
-      : '未在本机找到 WorkBuddy 桌面端的 Turing SDK（native/turing-sdk）',
+      ? (requiredVariant
+        ? `未找到可用的 Turing SDK（需要 ${requiredVariant} 版）：${mismatches.join('；')}`
+        : `找到的 Turing SDK 与安装版本不匹配：${mismatches.join('；')}`)
+      : (requiredVariant
+        ? `未在本机找到可用的 Turing SDK（需要 ${requiredVariant} 版）`
+        : '未在本机找到 WorkBuddy 桌面端的 Turing SDK（native/turing-sdk）'),
     tried,
   };
 }
@@ -318,6 +348,10 @@ export function createTuringDeviceTokenProvider(opts = {}) {
     ? opts.defaultProductVersion
     : () => String(opts.defaultProductVersion || '');
   const onSdkDiscovered = typeof opts.onSdkDiscovered === 'function' ? opts.onSdkDiscovered : null;
+  /** 可选的地区变体约束：'domestic'（CN）或 'overseas'（国际）。 */
+  const requiredVariant = opts.requireVariant === 'domestic' || opts.requireVariant === 'overseas'
+    ? opts.requireVariant
+    : '';
   const refreshIntervalMs = positiveInt(opts.refreshIntervalMs ?? env.WORKBUDDY_DEVICE_TOKEN_REFRESH_MS, DEFAULT_REFRESH_INTERVAL_MS, 50);
   const requestTimeoutMs = positiveInt(opts.requestTimeoutMs ?? env.WORKBUDDY_TURING_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, 1000);
   const retryBaseMs = positiveInt(opts.retryBaseMs, DEFAULT_RETRY_BASE_MS, 50);
@@ -348,6 +382,8 @@ export function createTuringDeviceTokenProvider(opts = {}) {
   let inflight = null;
   let timer = null;
   let stopped = false;
+  /** 暂停：切到另一个地区时停掉本地区的定时刷新；与 stop() 不同，之后可以 resume()。 */
+  let paused = false;
   /** 追踪在途 worker 子进程，stop() 时立即清理，避免桥重启/退出后残留孤儿 Electron/Node 进程。 */
   const activeChildren = new Set();
 
@@ -355,13 +391,14 @@ export function createTuringDeviceTokenProvider(opts = {}) {
     if (sdkChecked) return sdkMeta;
     sdkChecked = true;
     if (typeof opts.discover === 'function') {
-      const r = opts.discover({ env, platform: opts.platform || process.platform }) || {};
+      const r = opts.discover({ env, platform: opts.platform || process.platform, requireVariant: requiredVariant }) || {};
       sdkMeta = r.sdk || null;
       discoveryError = r.error || '';
     } else {
       const r = discoverTuringSdk({
         env,
         platform: opts.platform,
+        requireVariant: requiredVariant,
         home: opts.home,
         exists: opts.exists,
         readFile: opts.readFile,
@@ -471,7 +508,7 @@ export function createTuringDeviceTokenProvider(opts = {}) {
   });
 
   function scheduleNext() {
-    if (stopped || disabled) return;
+    if (stopped || disabled || paused) return;
     if (timer) { clearTimeout(timer); timer = null; }
     const nextAt = failures > 0 ? nextRetryAt : (fetchedAt + refreshIntervalMs);
     const delay = Math.max(50, nextAt - now());
@@ -533,7 +570,7 @@ export function createTuringDeviceTokenProvider(opts = {}) {
   }
 
   function startRefresh() {
-    if (disabled || stopped) return Promise.resolve(token);
+    if (disabled || stopped || paused) return Promise.resolve(token);
     if (inflight) return inflight;
     if (failures > 0 && now() < nextRetryAt) return Promise.resolve(token);
     inflight = performRefresh()
@@ -546,7 +583,7 @@ export function createTuringDeviceTokenProvider(opts = {}) {
   }
 
   async function ensure(budgetMs = 0) {
-    if (disabled || stopped) return '';
+    if (disabled || stopped || paused) return '';
     const current = token;
     const softExpired = Boolean(current) && fetchedAt > 0 && now() - fetchedAt >= refreshIntervalMs;
     if (current && !softExpired) return current;
@@ -577,7 +614,10 @@ export function createTuringDeviceTokenProvider(opts = {}) {
     /** 启动预热：立即触发一次后台刷新（不阻塞）。 */
     warmUp() {
       if (disabled || stopped) return;
-      if (token && now() - fetchedAt < refreshIntervalMs) return;
+      if (token && now() - fetchedAt < refreshIntervalMs) {
+        if (!paused && !timer) scheduleNext();
+        return;
+      }
       void startRefresh();
     },
     async probe() {
@@ -595,6 +635,8 @@ export function createTuringDeviceTokenProvider(opts = {}) {
         tokenLength: token.length,
         fetchedAt: fetchedAt || null,
         expiresAt: fetchedAt ? fetchedAt + refreshIntervalMs : null,
+        requireVariant: requiredVariant || null,
+        paused,
         lastError,
         failures,
         sdk: sdkMeta
@@ -616,6 +658,17 @@ export function createTuringDeviceTokenProvider(opts = {}) {
         activeChildren.delete(child);
         try { child.kill('SIGKILL'); } catch { /* ignore */ }
       }
+    },
+    /** 暂停后台刷新（在途刷新完成后的下一次调度会被跳过；不杀当前子进程）。 */
+    pause() {
+      paused = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+    },
+    /** 恢复本地区：已有新鲜 token 就只重排定时器，否则立即预热。 */
+    resume() {
+      if (stopped || disabled) return;
+      paused = false;
+      this.warmUp();
     },
   };
 }
