@@ -23,40 +23,60 @@
  * 这与 find-workbuddy 只查文件存在性的做法刻意不同：runtime 是目录，误判的
  * 代价（诊断假绿、写坏别人的目录）比多花几毫秒大得多。
  */
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
+
+/**
+ * 临时关掉 Electron 的 asar fs 补丁：
+ * dsh 宿主及 `ELECTRON_RUN_AS_NODE=1` 子进程里 `.asar` 会被虚拟成目录，
+ * `statSync` 返回 size 0、`openSync` 抛 ENOENT/EISDIR，导致 0.3+ 打包安装被误判缺失。
+ */
+function withoutAsarPatch(fn) {
+  const proc = /** @type {{ noAsar?: boolean }} */ (process);
+  const had = Object.prototype.hasOwnProperty.call(proc, 'noAsar');
+  const prev = proc.noAsar;
+  proc.noAsar = true;
+  try {
+    return fn();
+  } finally {
+    if (had) proc.noAsar = prev;
+    else delete proc.noAsar;
+  }
+}
 
 /** 只读 asar 索引头（8+headerSize 字节）并缓存；不引入 asar 依赖。 */
 const asarIndexCache = new Map();
 function readAsarIndex(asarPath) {
-  try {
-    const st = statSync(asarPath);
-    const key = `${st.mtimeMs}:${st.size}`;
-    const cached = asarIndexCache.get(asarPath);
-    if (cached && cached.key === key) return cached;
-    let fd;
+  return withoutAsarPatch(() => {
     try {
-      fd = openSync(asarPath, 'r');
-      const head = Buffer.alloc(8);
-      if (readSync(fd, head, 0, 8, 0) !== 8) return null;
-      const headerSize = head.readUInt32LE(4);
-      if (headerSize <= 8 || headerSize > 64 * 1024 * 1024) return null;
-      const buf = Buffer.alloc(headerSize);
-      if (readSync(fd, buf, 0, headerSize, 8) !== headerSize) return null;
-      const jsonLen = buf.readUInt32LE(4);
-      if (jsonLen <= 0 || jsonLen > headerSize - 8) return null;
-      const files = JSON.parse(buf.toString('utf8', 8, 8 + jsonLen))?.files;
-      if (!files || typeof files !== 'object') return null;
-      const rec = { key, files, dataStart: 8 + headerSize };
-      asarIndexCache.set(asarPath, rec);
-      return rec;
-    } finally {
-      if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+      const st = statSync(asarPath);
+      const key = `${st.mtimeMs}:${st.size}`;
+      const cached = asarIndexCache.get(asarPath);
+      if (cached && cached.key === key) return cached;
+      let fd;
+      try {
+        fd = openSync(asarPath, 'r');
+        const head = Buffer.alloc(8);
+        if (readSync(fd, head, 0, 8, 0) !== 8) return null;
+        const headerSize = head.readUInt32LE(4);
+        if (headerSize <= 8 || headerSize > 64 * 1024 * 1024) return null;
+        const buf = Buffer.alloc(headerSize);
+        if (readSync(fd, buf, 0, headerSize, 8) !== headerSize) return null;
+        const jsonLen = buf.readUInt32LE(4);
+        if (jsonLen <= 0 || jsonLen > headerSize - 8) return null;
+        const files = JSON.parse(buf.toString('utf8', 8, 8 + jsonLen))?.files;
+        if (!files || typeof files !== 'object') return null;
+        const rec = { key, files, dataStart: 8 + headerSize };
+        asarIndexCache.set(asarPath, rec);
+        return rec;
+      } finally {
+        if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+      }
+    } catch {
+      return null;
     }
-  } catch {
-    return null;
-  }
+  });
 }
 
 /** DSH Desktop 0.3+：资源目录磁盘上是空的，真正运行时在 resources/app.asar/dsh 里。 */
@@ -73,19 +93,21 @@ export function readPackedDshVersion(runtimeDir = '') {
   const rec = readAsarIndex(asarPath);
   const entry = rec?.files?.dsh?.files?.['package.json'];
   if (!rec || !entry?.offset) return '';
-  let fd;
-  try {
-    fd = openSync(asarPath, 'r');
-    const size = Number(entry.size);
-    if (!Number.isFinite(size) || size <= 0 || size > 256 * 1024) return '';
-    const buf = Buffer.alloc(size);
-    if (readSync(fd, buf, 0, size, rec.dataStart + Number(entry.offset)) !== size) return '';
-    return String(JSON.parse(buf.toString('utf8'))?.version || '');
-  } catch {
-    return '';
-  } finally {
-    if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
-  }
+  return withoutAsarPatch(() => {
+    let fd;
+    try {
+      fd = openSync(asarPath, 'r');
+      const size = Number(entry.size);
+      if (!Number.isFinite(size) || size <= 0 || size > 256 * 1024) return '';
+      const buf = Buffer.alloc(size);
+      if (readSync(fd, buf, 0, size, rec.dataStart + Number(entry.offset)) !== size) return '';
+      return String(JSON.parse(buf.toString('utf8'))?.version || '');
+    } catch {
+      return '';
+    } finally {
+      if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+    }
+  });
 }
 
 /** 目录"像 DSH 运行时"：DSH Desktop（含 0.3+ 打包 asar）或独立安装形态。 */
@@ -97,7 +119,7 @@ export function looksLikeDshRuntime(dir) {
       || existsSync(join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'))
     ) return true;
     const asarPath = join(dirname(dir), 'app.asar');
-    return existsSync(asarPath) && asarHasDshRuntime(asarPath);
+    return withoutAsarPatch(() => existsSync(asarPath)) && asarHasDshRuntime(asarPath);
   } catch {
     return false;
   }
@@ -363,4 +385,60 @@ export function findDshRuntime() {
   }
   lastMissAt = Date.now();
   return '';
+}
+
+// ── dsh profile 探测（issue #52）─────────────────────────────────────────
+//
+// 控制台（config.mjs）与插件（dsh-plugin/lib/index.js）都要知道「当前该看哪个
+// profile」：插件可能装在 web / acp 等非 desktop profile，写死 desktop 会让诊断
+// 误报、旧路由清理改错文件。放在这里共享，避免两边各写一份漂移。
+
+/** 本插件的两种安装包名（与 lib/dsh.mjs 的 NATIVE_PLUGIN_BUNDLES 保持一致）。 */
+const DSH_PLUGIN_BUNDLES = ['dsh-plugin-workbuddy', 'workbuddy-to-dsh'];
+
+/** 读一个 profile 的 package.json 声明的 bundles；读不到或格式不对返回空数组。 */
+function profileBundles(profileDir) {
+  try {
+    const pkg = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'));
+    const list = pkg?.dsh?.profile?.bundles;
+    return Array.isArray(list) ? list.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 未显式指定 profile 时，从 `<DSH_HOME>/profiles/` 里挑实际该看的那个。
+ *
+ * 判据按证据强弱：
+ *   1. `package.json` 的 bundles 里声明了本插件的 profile（desktop 优先，
+ *      多个命中时按名称排序取第一个，保证结果确定）；
+ *   2. 存在 desktop 目录时用 desktop（历史默认）；
+ *   3. 只有一个 profile 目录时用那一个；
+ *   4. 都不成立（例如 DSH_HOME 指向尚未初始化的目录）→ desktop。
+ *
+ * 每次读取都会重新扫描（目录数量很少），因此安装插件/切换 profile 后立即生效。
+ *
+ * @param {string} home dsh 配置根目录（`<DSH_HOME>`）
+ * @returns {{ name: string, dir: string }}
+ */
+export function detectDshProfile(home) {
+  const profilesRoot = join(home, 'profiles');
+  let names = [];
+  try {
+    names = readdirSync(profilesRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() || e.isSymbolicLink())
+      .map((e) => e.name)
+      .sort();
+  } catch {
+    return { name: 'desktop', dir: join(profilesRoot, 'desktop') };
+  }
+  const withPlugin = names.filter((n) => profileBundles(join(profilesRoot, n))
+    .some((b) => DSH_PLUGIN_BUNDLES.includes(b)));
+  let picked = 'desktop';
+  if (withPlugin.includes('desktop')) picked = 'desktop';
+  else if (withPlugin.length) picked = withPlugin[0];
+  else if (names.includes('desktop')) picked = 'desktop';
+  else if (names.length === 1) picked = names[0];
+  return { name: picked, dir: join(profilesRoot, picked) };
 }

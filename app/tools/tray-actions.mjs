@@ -8,6 +8,8 @@
  *   notify         - send a native OS desktop notification (<title> <body>)
  *   check-update   - call /api/upstream-commits/check and print ASCII-escaped JSON
  *   update         - call /api/upstream-commits/update and print ASCII-escaped JSON
+ *   accounts       - list console-known WorkBuddy accounts (ASCII JSON)
+ *   switch-account - switch WorkBuddy account through the dashboard
  *   start-services / stop-services / restart-services
  */
 import { spawn, spawnSync } from 'node:child_process';
@@ -15,6 +17,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildSpawnNodeEnv, resolveStableNode } from '../lib/node-runtime.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -61,12 +64,13 @@ function chromeCandidates() {
   return list;
 }
 
-function detached(file, args, visible = false) {
+function detached(file, args, visible = false, env = process.env) {
   const child = spawn(file, args, {
     cwd: ROOT,
     detached: true,
     windowsHide: !visible,
     stdio: 'ignore',
+    env,
   });
   child.on('error', () => { /* 打不开不影响宿主自身 */ });
   child.unref();
@@ -159,10 +163,33 @@ if (action === 'open') {
 } else if (action === 'notify') {
   const ok = sendDesktopNotification(process.argv[3] || 'WorkBuddy Bridge', process.argv[4] || '');
   process.stdout.write(asciiJson({ ok }) + '\n');
+} else if (action === 'bridges-status') {
+  (async () => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/bridges`, {
+        headers: { 'x-workbuddy-panel': '1' },
+        signal: AbortSignal.timeout(12000),
+      });
+      const body = await res.json().catch(() => ({}));
+      const bridges = Array.isArray(body.instances) ? body.instances.map((x) => ({
+        id: x.id, port: x.port, running: !!x.running, ok: !!x.ok,
+      })) : [];
+      process.stdout.write(asciiJson({
+        ok: res.ok && body.ok !== false,
+        console: res.ok && body.ok !== false,
+        bridges,
+        failed: bridges.filter((x) => !x.ok).map((x) => x.id),
+      }) + '\n');
+    } catch (err) {
+      process.stdout.write(asciiJson({
+        ok: false, console: false, bridges: [], failed: [], error: String(err.message || err),
+      }) + '\n');
+    }
+  })();
 } else if (action === 'accounts') {
   /*
-   * 本机增强：列出控制台认得的 WorkBuddy 账号（只读）。
-   * 输出是精简后的 ASCII JSON（不转义控制字符以外的中文），给托盘菜单 / 命令行用：
+   * 本机增强：列出控制台识得的 WorkBuddy 账号（只读）。
+   * 输出是精简后的 ASCII JSON（不转义控制字符以外的中文），给托盘菜单 / 命令行用。
    *   node tools/tray-actions.mjs accounts
    */
   (async () => {
@@ -195,7 +222,7 @@ if (action === 'open') {
   })();
 } else if (action === 'switch-account') {
   /*
-   * 本机增强：切换 WorkBuddy 账号。参数可以是凭据文件名、uid、别名或昵称（不区分大小写）：
+   * 本机增强：切换 WorkBuddy 账号。参数可以是凭据文件名、uid、别名或昵称（不区分大小写）。
    *   node tools/tray-actions.mjs switch-account workbuddy-desktop.info
    *   node tools/tray-actions.mjs switch-account 123456789012
    * 走控制台同一套 /api/account/switch（插件里已处理桌面端 / 插件凭据 / 桥重启）。
@@ -358,18 +385,38 @@ if (action === 'open') {
       }
       return [...pids];
     };
+    const registeredPorts = async () => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/bridges`, {
+          headers: panelHeaders, signal: AbortSignal.timeout(1500),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (Array.isArray(body.instances)) {
+          return body.instances.map((x) => Number(x.port)).filter((n) => n > 0);
+        }
+      } catch { /* 控制台未运行：回退直接读注册表文件 */ }
+      try {
+        const raw = JSON.parse(readFileSync(join(ROOT, 'dashboard', '.bridge-instances.json'), 'utf8'));
+        return Array.isArray(raw?.instances) ? raw.instances.map((x) => Number(x.port)).filter((n) => n > 0) : [];
+      } catch { return []; }
+    };
     const stopAll = async () => {
-      const pids = portOwners([DASHBOARD_PORT, BRIDGE_PORT]).filter((pid) => pid !== process.pid);
+      const ports = [...new Set([DASHBOARD_PORT, BRIDGE_PORT, ...(await registeredPorts())])];
+      const pids = portOwners(ports).filter((pid) => pid !== process.pid);
       for (const pid of pids) {
         try { process.kill(pid); } catch { /* 已退出 */ }
       }
-      const down = await waitUntil(async () => !(await portUp(DASHBOARD_PORT)) && !(await portUp(BRIDGE_PORT)), 6000);
+      const down = await waitUntil(async () => {
+        for (const port of ports) { if (await portUp(port)) return false; }
+        return true;
+      }, 6000);
       return { down, stopped: pids };
     };
     const startAll = async () => {
       let cUp = await consoleUp();
       if (!cUp) {
-        detached(process.execPath, [join(ROOT, 'tools', 'launch-detached.mjs')], false);
+        const nodeExe = resolveStableNode();
+        detached(nodeExe, [join(ROOT, 'tools', 'launch-detached.mjs')], false, buildSpawnNodeEnv(nodeExe));
         cUp = await waitUntil(consoleUp, 14000);
       }
       if (!cUp) {
@@ -390,6 +437,25 @@ if (action === 'open') {
           return { ok: false, console: true, bridge: false, error: String((err && err.message) || err) };
         }
       }
+      /* 多桥：补拉注册表中未运行的桥实例 */
+      try {
+        const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/bridges`, {
+          headers: panelHeaders, signal: AbortSignal.timeout(2500),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (Array.isArray(body.instances)) {
+          for (const inst of body.instances) {
+            if (inst.ok || inst.health?.loginRequired || /no local login credential/i.test(String(inst.health?.error || ''))) continue;
+            if (inst.id === 1 && bUp) continue;
+            await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/bridges`, {
+              method: 'POST',
+              headers: { ...panelHeaders, 'content-type': 'application/json' },
+              body: JSON.stringify({ action: 'start', id: inst.id }),
+              signal: AbortSignal.timeout(15000),
+            }).catch(() => {});
+          }
+        }
+      } catch { /* 单桥环境忽略 */ }
       return { ok: true, console: true, bridge: true };
     };
     try {
@@ -421,6 +487,6 @@ if (action === 'open') {
   }
   process.stdout.write(`open-url pid=${openUrlCrossPlatform(target)}\n`);
 } else {
-  process.stderr.write('usage: tray-actions.mjs <open|log|notify|accounts|switch-account|check-update|update|start-services|stop-services|restart-services|open-url>\n');
+  process.stderr.write('usage: tray-actions.mjs <open|log|notify|check-update|update|start-services|stop-services|restart-services|open-url>\n');
   process.exit(1);
 }

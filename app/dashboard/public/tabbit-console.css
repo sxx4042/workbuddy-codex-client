@@ -1,0 +1,629 @@
+/* 页问额度控制台：仅作用于自己注入的导航按钮与页面，不改原面板的布局。 */
+
+.tb-nav-button {
+  font-family: inherit;
+  background: transparent;
+  color: var(--text-secondary);
+  border: 0;
+  transition: background-color .15s ease, color .15s ease;
+}
+.tb-nav-button .tb-nav-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--muted);
+}
+.tb-nav-button .tb-nav-ic svg { width: 16px; height: 16px; display: block; }
+.tb-nav-button:hover { background: var(--surface-subtle) !important; color: var(--text) !important; }
+.tb-nav-button[data-active="true"] {
+  background: var(--primary-soft) !important;
+  color: var(--primary-text) !important;
+  font-weight: 600;
+}
+.tb-nav-button[data-active="true"] .tb-nav-ic { color: var(--primary-text); }
+
+body.wb-tabbit-mode #root main > :not(#wb-tabbit-page) { display: none !important; }
+body.wb-tabbit-mode #wb-tabbit-page[hidden] { display: block !important; }
+body.wb-tabbit-mode #topBarSticky h1 { visibility: hidden; position: relative; white-space: nowrap; }
+body.wb-tabbit-mode #topBarSticky h1::after {
+  content: "页问额度";
+  visibility: visible;
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: max-content;
+  color: var(--text);
+  font: inherit;
+  letter-spacing: inherit;
+}
+body.wb-tabbit-mode #topBarSticky h1 ~ * { display: none !important; }
+body.wb-tabbit-mode #topBarSticky > div:last-child { display: none !important; }
+
+/* 原导航里的 active 是 inline style，需要 !important 把它按住。 */
+body.wb-tabbit-mode #navTabs .nav-tab:not([data-wb-tabbit-nav]) {
+  background: transparent !important;
+  color: var(--text-secondary) !important;
+  font-weight: 500 !important;
+}
+body.wb-tabbit-mode #navTabs .nav-tab:not([data-wb-tabbit-nav]) > span:first-child { color: var(--muted) !important; }
+body.wb-tabbit-mode #root div.nav-tabs > button:not([data-wb-tabbit-nav]) {
+  background: transparent !important;
+  color: var(--text-secondary) !important;
+  box-shadow: none !important;
+}
+
+#wb-tabbit-page {
+  font-family: inherit;
+  color: var(--text);
+  display: block;
+  min-width: 0;
+}
+#wb-tabbit-page[hidden] { display: none !important; }
+#wb-tabbit-page *, #wb-tabbit-page *::before, #wb-tabbit-page *::after { box-sizing: border-box; }
+
+#wb-tabbit-page .tb-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+#wb-tabbit-page .tb-notice[hidden] { display: none !important; }
+#wb-tabbit-page .tb-notice-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-top: 5px;
+  background: var(--info);
+  box-shadow: 0 0 0 3px var(--info-soft);
+}
+#wb-tabbit-page .tb-notice.is-good { border-color: var(--ok-border); background: var(--ok-soft); }
+#wb-tabbit-page .tb-notice.is-good .tb-notice-dot { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+#wb-tabbit-page .tb-notice.is-err { border-color: var(--fail-border); background: var(--fail-soft); }
+#wb-tabbit-page .tb-notice.is-err .tb-notice-dot { background: var(--fail); box-shadow: 0 0 0 3px var(--fail-soft); }
+#wb-tabbit-page .tb-notice.is-warn { border-color: var(--warn-border); background: var(--warn-soft); }
+#wb-tabbit-page .tb-notice.is-warn .tb-notice-dot { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+#wb-tabbit-page .tb-notice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#wb-tabbit-page .tb-notice-close {
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 17px;
+  line-height: 1.05;
+}
+#wb-tabbit-page .tb-notice-close:hover { color: var(--text); }
+
+#wb-tabbit-page .tb-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.34fr) minmax(290px, 0.86fr);
+  gap: 18px;
+  align-items: stretch;
+}
+#wb-tabbit-page .tb-card {
+  padding: 22px 24px;
+  min-width: 0;
+  border-radius: 18px;
+}
+#wb-tabbit-page .tb-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+#wb-tabbit-page .tb-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+#wb-tabbit-page .tb-head-icon {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  color: var(--primary-text);
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+}
+#wb-tabbit-page .tb-head-icon svg { width: 19px; height: 19px; display: block; }
+#wb-tabbit-page .tb-head-icon-cal { color: var(--warn); background: var(--warn-soft); border-color: var(--warn-border); }
+#wb-tabbit-page .tb-head-icon-user { color: var(--info); background: var(--info-soft); border-color: var(--info-border); }
+#wb-tabbit-page .tb-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+#wb-tabbit-page .tb-sub {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+#wb-tabbit-page .tb-body { min-width: 0; }
+#wb-tabbit-page .tb-muted { color: var(--muted); font-size: 12.5px; padding: 6px 0; }
+#wb-tabbit-page .tb-empty {
+  padding: 16px 14px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+  background: var(--surface-subtle);
+}
+
+#wb-tabbit-page .tb-quota-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+#wb-tabbit-page .tb-big {
+  display: flex;
+  align-items: baseline;
+  font-size: 44px;
+  line-height: 1;
+  font-weight: 680;
+  letter-spacing: -0.045em;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+#wb-tabbit-page .tb-big span {
+  margin-left: 2px;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--muted);
+}
+#wb-tabbit-page .tb-kicker {
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+#wb-tabbit-page .tb-tags {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 3px;
+}
+#wb-tabbit-page .tb-progress {
+  height: 8px;
+  margin: 20px 0 18px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+#wb-tabbit-page .tb-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #3b82f6, #22c7e6);
+  transition: width .35s ease;
+}
+#wb-tabbit-page .tb-progress.is-warn .tb-progress-fill { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+#wb-tabbit-page .tb-progress.is-danger .tb-progress-fill { background: linear-gradient(90deg, #ef4444, #fb7185); }
+
+#wb-tabbit-page .tb-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+}
+#wb-tabbit-page .tb-stat {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px;
+  background: var(--surface-subtle);
+}
+#wb-tabbit-page .tb-stat > span {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--muted);
+  letter-spacing: 0.015em;
+}
+#wb-tabbit-page .tb-stat > strong {
+  display: block;
+  font-size: 13px;
+  line-height: 1.45;
+  font-weight: 620;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+#wb-tabbit-page .tb-stat > small {
+  display: block;
+  margin-top: 2px;
+  min-height: 14px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--faint);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+#wb-tabbit-page .tb-accountline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-top: 13px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+#wb-tabbit-page .tb-accountline strong { color: var(--text); font-weight: 600; }
+#wb-tabbit-page .tb-accountline code {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font: 10.5px/1.5 var(--font-mono, ui-monospace, "Cascadia Mono", Consolas, monospace);
+  word-break: break-all;
+}
+#wb-tabbit-page .tb-stamp {
+  margin: 7px 0 0;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--faint);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+#wb-tabbit-page .tb-error-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 13px;
+  border: 1px solid var(--fail-border);
+  border-radius: 12px;
+  background: var(--fail-soft);
+  font-size: 12px;
+  line-height: 1.6;
+}
+#wb-tabbit-page .tb-error-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--fail);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+#wb-tabbit-page .tb-error-main { flex: 1; min-width: 0; }
+#wb-tabbit-page .tb-error-main strong {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 620;
+  line-height: 1.5;
+}
+#wb-tabbit-page .tb-error-main p { margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }
+#wb-tabbit-page .tb-error-code {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--muted);
+  font: 10px/1.6 var(--font-mono, ui-monospace, "Cascadia Mono", Consolas, monospace);
+  vertical-align: 1px;
+}
+#wb-tabbit-page .tb-hint { margin: 0; font-size: 11.5px; line-height: 1.6; color: var(--muted); }
+#wb-tabbit-page .tb-warn-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  margin-top: 12px;
+  padding: 9px 11px;
+  border: 1px solid var(--warn-border);
+  border-radius: 10px;
+  background: var(--warn-soft);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+#wb-tabbit-page .tb-warn-inline strong { color: var(--text); font-weight: 620; white-space: nowrap; }
+
+#wb-tabbit-page .tb-loading { padding: 2px 0; }
+#wb-tabbit-page .tb-sk {
+  border-radius: 8px;
+  background: linear-gradient(90deg, var(--surface-subtle) 20%, var(--surface) 40%, var(--surface-subtle) 60%);
+  background-size: 240% 100%;
+  animation: tb-shimmer 1.5s ease-in-out infinite;
+}
+#wb-tabbit-page .tb-sk-big { width: 32%; height: 36px; margin-bottom: 13px; }
+#wb-tabbit-page .tb-sk-bar { width: 100%; height: 8px; margin-bottom: 16px; border-radius: 999px; }
+#wb-tabbit-page .tb-sk-line { width: 100%; height: 52px; margin-top: 9px; border-radius: 11px; }
+@keyframes tb-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  #wb-tabbit-page .tb-sk { animation: none; }
+  #wb-tabbit-page .tb-progress-fill { transition: none; }
+}
+
+/* 每日签到卡 */
+#wb-tabbit-page .tb-checkin-state {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin: 2px 0 17px;
+}
+#wb-tabbit-page .tb-checkin-mark {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+#wb-tabbit-page .tb-checkin-mark svg { width: 19px; height: 19px; display: block; }
+#wb-tabbit-page .tb-checkin-mark.is-done {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+#wb-tabbit-page .tb-checkin-main { flex: 1; min-width: 0; }
+#wb-tabbit-page .tb-checkin-main strong {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  vertical-align: -1px;
+  margin-right: 6px;
+}
+#wb-tabbit-page .tb-checkin-main p { margin: 6px 0 0; font-size: 11.5px; line-height: 1.6; color: var(--muted); }
+#wb-tabbit-page .tb-checkin-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); display: grid; gap: 9px; margin-bottom: 14px; }
+#wb-tabbit-page .tb-checkin-btn { width: 100%; height: 34px; justify-content: center; font-size: 12.5px; }
+#wb-tabbit-page .tb-checkin-hint { margin-top: 9px; }
+
+/* 账号 */
+#wb-tabbit-page .tb-lead { margin: -7px 0 12px; }
+#wb-tabbit-page .tb-accounts { display: flex; flex-direction: column; gap: 8px; }
+#wb-tabbit-page .tb-account {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: var(--surface-subtle);
+  transition: border-color .15s ease, background-color .15s ease;
+}
+#wb-tabbit-page .tb-account.is-active {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+}
+#wb-tabbit-page .tb-avatar {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1;
+  user-select: none;
+}
+#wb-tabbit-page .tb-account.is-active .tb-avatar { border-color: var(--primary-border); color: var(--primary-text); }
+#wb-tabbit-page .tb-account-main { flex: 1; min-width: 0; }
+#wb-tabbit-page .tb-account-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+#wb-tabbit-page .tb-account-title strong {
+  max-width: 100%;
+  color: var(--text);
+  font-weight: 620;
+  overflow-wrap: anywhere;
+}
+#wb-tabbit-page .tb-account-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin-top: 3px;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+#wb-tabbit-page .tb-account-meta code {
+  padding: 0 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  color: var(--muted);
+  background: var(--surface);
+  font: 10px/1.6 var(--font-mono, ui-monospace, "Cascadia Mono", Consolas, monospace);
+}
+#wb-tabbit-page .tb-account-error { color: var(--fail); overflow-wrap: anywhere; }
+#wb-tabbit-page .tb-account-actions {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 5px;
+}
+#wb-tabbit-page .tb-account-actions .wb-btn { height: 27px; padding: 0 9px; font-size: 11px; border-radius: 8px; white-space: nowrap; }
+#wb-tabbit-page .wb-btn[disabled] { opacity: .48; cursor: not-allowed; }
+
+#wb-tabbit-page .tb-import {
+  margin-top: 15px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+#wb-tabbit-page .tb-import > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.6;
+  color: var(--text);
+}
+#wb-tabbit-page .tb-import > summary::-webkit-details-marker { display: none; }
+#wb-tabbit-page .tb-import > summary::before {
+  content: "+";
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--muted);
+  background: var(--surface-subtle);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+}
+#wb-tabbit-page .tb-import[open] > summary::before { content: "−"; }
+#wb-tabbit-page .tb-summary-note { margin-left: auto; font-size: 10.5px; font-weight: 400; color: var(--faint); }
+#wb-tabbit-page .tb-import-form { display: flex; flex-direction: column; gap: 11px; margin-top: 13px; }
+#wb-tabbit-page .tb-field { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; line-height: 1.5; color: var(--text-secondary); }
+#wb-tabbit-page .tb-field input[type="text"],
+#wb-tabbit-page .tb-import textarea {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.6;
+  padding: 8px 10px;
+  transition: border-color .15s ease, box-shadow .15s ease, background-color .15s ease;
+}
+#wb-tabbit-page .tb-field input[type="text"] { height: 34px; }
+#wb-tabbit-page .tb-import textarea {
+  min-height: 108px;
+  resize: vertical;
+  font-family: var(--font-mono, ui-monospace, "Cascadia Mono", Consolas, monospace);
+  font-size: 11.5px;
+  line-height: 1.55;
+  word-break: break-all;
+}
+#wb-tabbit-page .tb-field input[type="text"]::placeholder,
+#wb-tabbit-page .tb-import textarea::placeholder { color: var(--faint); opacity: 1; }
+#wb-tabbit-page .tb-field input[type="text"]:focus,
+#wb-tabbit-page .tb-import textarea:focus {
+  outline: none;
+  border-color: var(--primary);
+  background: var(--surface);
+  box-shadow: var(--ring, 0 0 0 3px var(--primary-soft));
+}
+#wb-tabbit-page .tb-import-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 9px 12px;
+}
+#wb-tabbit-page .tb-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+#wb-tabbit-page .tb-check input { accent-color: var(--primary); width: 14px; height: 14px; margin: 0; }
+#wb-tabbit-page .tb-import-submit { min-width: 86px; justify-content: center; }
+
+#wb-tabbit-page .tb-foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 1px 4px 8px;
+  color: var(--faint);
+  font-size: 10.5px;
+  line-height: 1.7;
+}
+#wb-tabbit-page .tb-foot code {
+  padding: 0 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  color: var(--muted);
+  background: var(--surface-subtle);
+  font: 10px/1.6 var(--font-mono, ui-monospace, "Cascadia Mono", Consolas, monospace);
+}
+#wb-tabbit-page .tb-foot-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-top: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+
+@media (max-width: 1080px) {
+  #wb-tabbit-page .tb-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 720px) {
+  #wb-tabbit-page .tb-card { padding: 17px 16px; border-radius: 16px; }
+  #wb-tabbit-page .tb-big { font-size: 38px; }
+  #wb-tabbit-page .tb-account { flex-wrap: wrap; align-items: flex-start; }
+  #wb-tabbit-page .tb-account-main { flex: 1 1 calc(100% - 48px); }
+  #wb-tabbit-page .tb-account-actions { flex: 1 1 100%; justify-content: flex-end; padding-left: 45px; }
+  #wb-tabbit-page .tb-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #wb-tabbit-page .tb-stat { padding: 9px 10px; }
+  #wb-tabbit-page .tb-stat > strong { font-size: 12px; }
+  #wb-tabbit-page .tb-quota-top { gap: 8px; }
+}
+@media (max-width: 480px) {
+  #wb-tabbit-page .tb-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #wb-tabbit-page .tb-stats > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+  #wb-tabbit-page .tb-checkin-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #wb-tabbit-page .tb-account-actions { padding-left: 0; }
+  #wb-tabbit-page .tb-account-actions .wb-btn { height: 29px; padding: 0 11px; font-size: 11.5px; }
+  #wb-tabbit-page .tb-card-head { margin-bottom: 12px; }
+  #wb-tabbit-page .tb-summary-note { display: none; }
+}

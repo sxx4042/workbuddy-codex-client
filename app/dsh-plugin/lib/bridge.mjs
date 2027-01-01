@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, openSync, closeSync, readSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath, sep } from 'node:path';
 import { LOG_MAX_BYTES as BRIDGE_LOG_MAX_BYTES, rotateLogIfNeeded } from '../vendor/lib/log-rotate.mjs';
+import { resolveStableNode } from '../vendor/lib/node-runtime.mjs';
 
 /** 默认的桥脚本相对项目根的位置。 */
 export const BRIDGE_SCRIPT_REL = join('bridge', 'workbuddy-bridge.mjs');
@@ -257,6 +258,16 @@ export class BridgeClient {
     return this.#json(`/v1/quota/all${refresh ? '?refresh=1' : ''}`, { signal, timeoutMs: 60_000 });
   }
 
+  /** 读取桥侧多号协同池实时配置与活跃并发/派发计数。 */
+  poolConfig(signal) {
+    return this.#json('/v1/pool/config', { signal, timeoutMs: 5000 });
+  }
+
+  /** 热更新桥侧多号协同池配置（无需重启桥）。 */
+  setPoolConfig(body, signal) {
+    return this.#json('/v1/pool/config', { method: 'POST', body: body || {}, signal, timeoutMs: 5000 });
+  }
+
   quota(signal) {
     return this.#json('/v1/quota', { signal, timeoutMs: 20000 });
   }
@@ -454,7 +465,9 @@ export class BridgeSupervisor {
     /** 自动签到开关（undefined = 用桥自己的默认值）。 */
     this.autoCheckin = options.autoCheckin;
     this.autoStart = options.autoStart;
-    this.nodePath = options.nodePath || process.execPath;
+    // 不能用 process.execPath：在 DSH Desktop 里它是宿主 exe，detached 的桥会锁死它、
+    // 让桌面自更新装不进去。resolveStableNode 在 Electron 宿主下会换用真正的 Node。
+    this.nodePath = options.nodePath || resolveStableNode();
     this.env = options.env || {};
     this.onLog = options.onLog || (() => {});
 

@@ -31,12 +31,12 @@ import {
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { BridgeClient, BridgeSupervisor, BRIDGE_SCRIPT_REL } from './bridge.mjs';
 import { ConsoleSupervisor } from './console.mjs';
-import { failoverSignal, pickAccountFailoverTarget, pickFailoverTarget } from '../vendor/lib/failover.mjs';
+import { describePoolPlan, failoverSignal, pickAccountFailoverTarget, pickFailoverTarget } from '../vendor/lib/failover.mjs';
 import { annotateAccountUpstreamHealth } from '../vendor/lib/account-visibility.mjs';
 import { annotateAccountsHealth } from '../vendor/lib/account-health.mjs';
 import {
@@ -47,6 +47,7 @@ import {
   formatRejectedEnvWarning,
   formatDotenvSensitiveWarning,
 } from '../vendor/lib/env-file.mjs';
+import { detectDshProfile } from '../vendor/lib/find-dsh.mjs';
 export { readProjectEnv };
 /*
  * 用量上限（跨账号）的收集 / 合并 / 恢复时间兜底 —— **与控制台共用一份实现**。
@@ -65,7 +66,7 @@ import {
   listLimitHistory,
   backfillResetTimes,
 } from '../vendor/lib/limits.mjs';
-import { WorkBuddyAdapter, CODE } from './adapter.mjs';
+import { WorkBuddyAdapter, CODE, imageRequestTargetFor } from './adapter.mjs';
 import { toDirectory, pickDefaultModel } from './models.mjs';
 import { createTools } from './tools.mjs';
 import { createRouteTable, mountRoutes } from './routes.mjs';
@@ -91,6 +92,7 @@ import {
 } from './web-search-config.mjs';
 import { cleanLegacyRoutes, detectLegacyRoutes } from './legacy.mjs';
 import { PLUGIN_PACKAGE_NAMES } from './packageNames.mjs';
+import { registerDshGo } from './dsh-go.js';
 
 export const name = 'workbuddy';
 /** 硬依赖 llm：没有它就没有「原生路由」这件事，插件保持不激活比半激活好。 */
@@ -1014,6 +1016,20 @@ export const BRIDGE_ENV_PASSTHROUGH = Object.freeze([
   'WORKBUDDY_CLI_VERSION',
   'WORKBUDDY_IDE_VERSION',
   'WORKBUDDY_IDE_NAME',
+  // 官方 5.13.2 协议对齐开关与设备标识（不含访问令牌）
+  'WORKBUDDY_CHAT_GZIP',
+  'WORKBUDDY_SESSION_PRESENCE',
+  'WORKBUDDY_CONFIG_DIR',
+  'WORKBUDDY_DEVICE_ID',
+  'CODEBUDDY_DEVICE_ID',
+  'WORKBUDDY_DEVICE_NAME',
+  'WORKBUDDY_QIMEI36',
+  'CODEBUDDY_QIMEI36',
+  'WORKBUDDY_DEVICE_TOKEN_REGION',
+  'WORKBUDDY_DEVICE_TOKEN_MAX_AGE_MS',
+  'WORKBUDDY_TURING_EXEC_PATH',
+  'WORKBUDDY_CHECKIN_ACCOUNT_GAP_MS',
+  'CODEBUDDY_DISABLE_PROMPT_CACHING_1H',
   // 11128 / 预校验 / 诊断
   'WORKBUDDY_11128_FALLBACK',
   'WORKBUDDY_SKIP_MODEL_PREFLIGHT',
@@ -1041,6 +1057,8 @@ export const BRIDGE_ENV_PASSTHROUGH = Object.freeze([
   'WORKBUDDY_ACCOUNT_ARCHIVE_DIR',
   // 存档总开关（`0` = 完全不写存档，含临时目录夹具场景）
   'WORKBUDDY_ACCOUNT_ARCHIVE',
+  // 多桥隔离账号视图（本地定制；默认关，额外桥由 tools/bridge-multi.mjs 注入）
+  'WORKBUDDY_BRIDGE_SCOPED_ACCOUNTS',
   // 自动存档（启动即扫 / 目录监听 / 轮询兜底 / 降级存档）的细粒度开关
   'WORKBUDDY_ACCOUNT_ARCHIVE_AUTO',
   'WORKBUDDY_ACCOUNT_VAULT_REFRESH',
@@ -1107,12 +1125,35 @@ export function collectBridgeExtraEnv(projectEnv = {}, env = process.env) {
   return out;
 }
 
-/** dsh home / profile 目录（旧路由清理要用）。 */
-function resolveDshPaths() {  const home = process.env.DSH_HOME || join(homedir(), '.dsh');
-  const profile = process.env.DSH_PROFILE || 'desktop';
-  const profileDir = process.env.DSH_PROFILE_DIR || join(home, 'profiles', profile);
+/**
+ * dsh home / profile 目录（旧路由清理、面板诊断要用）。
+ *
+ * 优先级与 `config.mjs` 的 `config.dsh.profileDir` 一致：
+ * `DSH_PROFILE_DIR` > `DSH_PROFILE` > 自动探测实际装了本插件的 profile
+ * （见 `detectDshProfile`；未设 env 时若运行在 web / acp profile，写死 desktop
+ * 会让旧路由清理改错文件 —— issue #52）。
+ */
+function resolveDshPaths() {
+  const rawHome = process.env.DSH_HOME;
+  const home = rawHome && rawHome.trim() ? rawHome.trim() : join(homedir(), '.dsh');
+  const rawDir = process.env.DSH_PROFILE_DIR;
+  const rawProfile = process.env.DSH_PROFILE;
+  let profile = '';
+  let profileDir = '';
+  if (rawDir && rawDir.trim()) {
+    profileDir = rawDir.trim();
+    profile = basename(profileDir);
+  } else if (rawProfile && rawProfile.trim()) {
+    profile = rawProfile.trim();
+    profileDir = join(home, 'profiles', profile);
+  } else {
+    const detected = detectDshProfile(home);
+    profile = detected.name;
+    profileDir = detected.dir;
+  }
   return {
     home,
+    profile,
     profileDir,
     settingsPath: join(home, 'settings.yaml'),
     patchPath: join(profileDir, 'cordis.patch.yml'),
@@ -1529,18 +1570,29 @@ export function apply(ctx, rawConfig = {}) {
     }
     let stored;
     try {
-      // ⚠️ 原样传 ref —— 见上面注释，dsh 要用 bytes/width/height 做元数据核对
-      stored = await attachments.readImage(ref);
+      if (typeof attachments.readImageRequest === 'function') {
+        /*
+         * 交给 dsh 统一缩放/转码：超长截图按 `imageRequestTargetFor` 的预算缩小并复用
+         * dsh 的请求图片缓存（与 llm-pi-ai 同一条链路），不再原图直发。
+         * 额外带旧字段 `maxBytes`：0.2.1 时代的 dsh 读它，新 dsh 只读 maxImageBytes。
+         */
+        const target = imageRequestTargetFor(ref);
+        stored = await attachments.readImageRequest(ref, { ...target, maxBytes: target.maxImageBytes });
+      } else {
+        // 旧版 dsh 没有 readImageRequest：保持原样读图，并把完整 ref 交给它核对
+        stored = await attachments.readImage(ref);
+      }
     } catch (error) {
       log('图片附件读取失败', `${error?.code || ''} ${error?.message || error}`.trim());
       return null;
     }
     const bytes = stored?.data ?? stored?.bytes ?? stored?.buffer;
     if (!bytes) {
-      log('图片附件：readImage 返回里没有数据', String(ref.attachmentId).slice(0, 24));
+      log('图片附件：读取结果里没有数据', String(ref.attachmentId).slice(0, 24));
       return null;
     }
-    const mediaType = stored?.ref?.mediaType || ref.mediaType || 'image/png';
+    // readImageRequest 可能把 PNG 转成 JPEG：媒体类型优先取结果自己的
+    const mediaType = stored?.mediaType || stored?.ref?.mediaType || ref.mediaType || 'image/png';
     const base64 = Buffer.from(bytes).toString('base64');
     return `data:${mediaType};base64,${base64}`;
   };
@@ -2405,7 +2457,7 @@ export function apply(ctx, rawConfig = {}) {
       checkinAccount: state.checkinCache.account,
       /** 最近 20 条里的失败（概览页待办提醒用；避免客户端为"数几条"再拉一次明细） */
       recentFailed,
-      dsh: { home: dshPaths.home, profileDir: dshPaths.profileDir, settingsPath: dshPaths.settingsPath, patchPath: dshPaths.patchPath },
+      dsh: { home: dshPaths.home, profile: dshPaths.profile, profileDir: dshPaths.profileDir, settingsPath: dshPaths.settingsPath, patchPath: dshPaths.patchPath },
       client: clientGraphSummary(ctx.get('clientModules')),
       runtime: { version: PLUGIN_VERSION, node: process.version, pid: process.pid, pluginDir: PLUGIN_DIR },
       sampleModel: pickDefaultModel(catalog),
@@ -3115,6 +3167,315 @@ export function apply(ctx, rawConfig = {}) {
     await service.saveSelection(next);
   }
 
+  // 多号协同池读写：路由层与 dsh-go 原生面板共用同一份实现。
+  // - refresh=true：强制重读各号余额（`?refresh=1`，用户点击手动刷新时用）；默认走桥的 60s 缓存。
+  // - brief=true：给常驻轮询的轻量消费方（对话页积分胶囊）用 —— 非多号协同时不拉各号余额
+  //   （否则常驻轮询会让桥每分钟对所有账号打一轮上游），直接返回 pool:null；协同模式照常汇总。
+  const getPoolConfig = async ({ refresh = false, brief = false } = {}) => {
+    const validModes = new Set(['off', 'failover', 'dispatch']);
+    const validStrategies = new Set(['smart', 'manual']);
+    const readDiskState = () => {
+      try {
+        const p = process.env.WORKBUDDY_STATE_FILE
+          || join((process.env.WORKBUDDY_DATA_DIR || '').trim() || join(homedir(), '.workbuddy-bridge'), 'state.json');
+        if (!existsSync(p)) return {};
+        const parsed = JSON.parse(readFileSync(p, 'utf8'));
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      } catch { return {}; }
+    };
+    const envNow = readProjectEnv(projectRoot) || {};
+    const disk = readDiskState();
+    let source = 'local';
+    let cfg = {
+      after: Number(config.accountFailoverAfter) || 0,
+      mode: '',
+      strategy: validStrategies.has(String(disk.poolStrategy || '').toLowerCase()) ? String(disk.poolStrategy).toLowerCase() : 'smart',
+      rules: (disk.poolRules && typeof disk.poolRules === 'object' && !Array.isArray(disk.poolRules)) ? { ...disk.poolRules } : {},
+      excludedUids: Array.isArray(disk.poolExcludedUids) ? disk.poolExcludedUids.map(String).filter(Boolean) : [],
+    };
+    const rawDiskMode = String(disk.poolMode || '').trim().toLowerCase();
+    const rawEnvMode = String(envNow.WORKBUDDY_POOL_MODE || '').trim().toLowerCase();
+    cfg.mode = validModes.has(rawDiskMode) ? rawDiskMode : (validModes.has(rawEnvMode) ? rawEnvMode : (cfg.after > 0 ? 'dispatch' : 'off'));
+    if (cfg.after <= 0 && cfg.mode !== 'dispatch') cfg.mode = 'off';
+    for (const uid of cfg.excludedUids) {
+      if (!cfg.rules[uid]) cfg.rules[uid] = { tier: 'exclude', weight: 1, reserve: 0 };
+      else cfg.rules[uid] = { ...cfg.rules[uid], tier: 'exclude' };
+    }
+    const probed = await consoleSupervisor.probe().catch(() => null);
+    if (probed?.state === 'running') {
+      try {
+        const cr = await fetch(`${consoleSupervisor.url}/api/pool/config`, {
+          headers: { 'x-workbuddy-panel': '1' },
+          signal: AbortSignal.timeout(3000),
+        }).then((r) => (r.ok ? r.json() : null));
+        if (cr?.ok) {
+          source = 'console';
+          cfg = {
+            after: Number(cr.after) || 0,
+            mode: validModes.has(String(cr.mode || '')) ? String(cr.mode) : cfg.mode,
+            strategy: validStrategies.has(String(cr.strategy || '')) ? String(cr.strategy) : cfg.strategy,
+            rules: (cr.rules && typeof cr.rules === 'object' && !Array.isArray(cr.rules)) ? cr.rules : cfg.rules,
+            excludedUids: Array.isArray(cr.excludedUids) ? cr.excludedUids.map(String).filter(Boolean) : cfg.excludedUids,
+          };
+        }
+      } catch { /* fallback to disk + bridge */ }
+    }
+    // 非 brief 保持原来的并行（余额与健康/桥配置一起取）；brief 先看模式，非协同就跳过余额。
+    const quotaAllPromise = brief
+      ? null
+      : client.quotaAll({ refresh, signal: AbortSignal.timeout(15_000) }).catch(() => null);
+    const [health, bridgePool] = await Promise.all([
+      client.health(AbortSignal.timeout(3500)).catch(() => null),
+      client.poolConfig(AbortSignal.timeout(3500)).catch(() => null),
+    ]);
+    if (source === 'local' && bridgePool?.ok) source = 'bridge';
+    const effectiveMode = (bridgePool?.ok && validModes.has(String(bridgePool.mode || ''))) ? String(bridgePool.mode) : cfg.mode;
+    const effectiveStrategy = (bridgePool?.ok && validStrategies.has(String(bridgePool.strategy || ''))) ? String(bridgePool.strategy) : cfg.strategy;
+    const effectiveRules = (bridgePool?.ok && bridgePool.rules && typeof bridgePool.rules === 'object') ? bridgePool.rules : cfg.rules;
+    const effectiveExcluded = (bridgePool?.ok && Array.isArray(bridgePool.excludedUids)) ? bridgePool.excludedUids.map(String).filter(Boolean) : cfg.excludedUids;
+    if (brief && effectiveMode !== 'dispatch') {
+      return {
+        source,
+        after: cfg.after,
+        mode: effectiveMode,
+        strategy: effectiveStrategy,
+        rules: effectiveRules,
+        excludedUids: effectiveExcluded,
+        envKey: 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER',
+        pool: null,
+        brief: true,
+      };
+    }
+    const quotaAll = quotaAllPromise
+      ? await quotaAllPromise
+      : await client.quotaAll({ refresh, signal: AbortSignal.timeout(15_000) }).catch(() => null);
+    const rows = Array.isArray(quotaAll?.accounts) ? quotaAll.accounts : [];
+    const primaryUid = String(health?.auth?.userId || '').trim();
+    const activeRow = primaryUid ? rows.find((r) => r && String(r.uid || r.userId || '') === primaryUid) : null;
+    const activeRegionRaw = String(activeRow?.region || health?.auth?.region || '').trim().toLowerCase();
+    const activeRegion = activeRegionRaw === 'intl' ? 'global' : (activeRegionRaw === 'global' || activeRegionRaw === 'cn' ? activeRegionRaw : '');
+    const aliases = (disk.accountAliases && typeof disk.accountAliases === 'object' && !Array.isArray(disk.accountAliases))
+      ? disk.accountAliases
+      : {};
+    const plan = describePoolPlan(rows, {
+      activeRegion,
+      primaryUid,
+      excludedUids: effectiveExcluded,
+      poolRules: effectiveRules,
+      strategy: effectiveStrategy,
+      accountHealth: health?.accountHealth || null,
+      inflightByUid: bridgePool?.activeInflight || health?.pool?.activeInflight || null,
+      dispatchCountByUid: bridgePool?.dispatchCounts || health?.pool?.dispatchCounts || null,
+      aliases,
+    });
+    return {
+      source,
+      after: cfg.after,
+      mode: effectiveMode,
+      strategy: effectiveStrategy,
+      rules: effectiveRules,
+      excludedUids: effectiveExcluded,
+      envKey: 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER',
+      pool: {
+        enabled: effectiveMode !== 'off' && (cfg.after > 0 || effectiveMode === 'dispatch'),
+        mode: effectiveMode,
+        failoverAfter: cfg.after,
+        excludedUids: effectiveExcluded,
+        rules: effectiveRules,
+        activeInflight: bridgePool?.activeInflight || health?.pool?.activeInflight || {},
+        dispatchCounts: bridgePool?.dispatchCounts || health?.pool?.dispatchCounts || {},
+        activeRegion,
+        ...plan,
+      },
+    };
+  };
+  const setPoolConfig = async (body) => {
+    const validModes = new Set(['off', 'failover', 'dispatch']);
+    const validStrategies = new Set(['smart', 'manual']);
+    const validTiers = new Set(['prefer', 'auto', 'backup', 'exclude']);
+    const normalizeRule = (raw) => {
+      if (!raw || typeof raw !== 'object') return null;
+      const t = String(raw.tier || 'auto').trim().toLowerCase();
+      const tier = validTiers.has(t) ? t : 'auto';
+      const wNum = Number(raw.weight);
+      const weight = Number.isFinite(wNum) && wNum >= 1 ? Math.min(10, Math.round(wNum)) : 1;
+      const rNum = Number(raw.reserve);
+      const reserve = Number.isFinite(rNum) && rNum > 0 ? Math.min(10_000_000, Math.round(rNum * 100) / 100) : 0;
+      if (tier === 'auto' && weight === 1 && reserve === 0) return null;
+      return { tier, weight, reserve };
+    };
+    const poolStateFilePath = () => process.env.WORKBUDDY_STATE_FILE
+      || join((process.env.WORKBUDDY_DATA_DIR || '').trim() || join(homedir(), '.workbuddy-bridge'), 'state.json');
+    const writeStatePatchAtomic = (patch) => {
+      const target = poolStateFilePath();
+      let base = {};
+      try {
+        if (existsSync(target)) {
+          const parsed = JSON.parse(readFileSync(target, 'utf8'));
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) base = parsed;
+        }
+      } catch { base = {}; }
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === null || v === undefined) delete base[k];
+        else base[k] = v;
+      }
+      mkdirSync(dirname(target), { recursive: true });
+      const tmp = `${target}.${process.pid}-${Date.now()}-${randomBytes(3).toString('hex')}.tmp`;
+      writeFileSync(tmp, JSON.stringify(base, null, 2), 'utf8');
+      renameSync(tmp, target);
+    };
+    const syncWatchdog = (afterVal) => {
+      const n = Number(afterVal) > 0 ? Math.floor(afterVal) : 0;
+      config.accountFailoverAfter = n;
+      if (n > 0) {
+        try { startAccountFailoverWatchdog(); } catch { /* 已在跑就忽略 */ }
+      } else {
+        try { stopAccountFailoverWatchdog(); } catch { /* 没有定时器就忽略 */ }
+      }
+    };
+    const probed = await consoleSupervisor.probe().catch(() => null);
+    if (probed?.state === 'running') {
+      const res = await fetch(`${consoleSupervisor.url}/api/pool/config`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-workbuddy-panel': '1' },
+        body: JSON.stringify(body || {}),
+        signal: AbortSignal.timeout(5000),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!d?.ok) throw new Error(d?.error || `HTTP ${res.status}`);
+      syncWatchdog(d.after);
+      return {
+        source: 'console',
+        after: Number(d.after) || 0,
+        mode: d.mode,
+        strategy: d.strategy,
+        rules: d.rules || {},
+        excludedUids: Array.isArray(d.excludedUids) ? d.excludedUids : [],
+        saved: d.saved !== false,
+      };
+    }
+    const p = poolStateFilePath();
+    let disk = {};
+    try {
+      if (existsSync(p)) {
+        const parsed = JSON.parse(readFileSync(p, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) disk = parsed;
+      }
+    } catch { disk = {}; }
+    const envNow = readProjectEnv(projectRoot) || {};
+    let after = Number(config.accountFailoverAfter) || 0;
+    const rawDiskMode = String(disk.poolMode || '').trim().toLowerCase();
+    const rawEnvMode = String(envNow.WORKBUDDY_POOL_MODE || '').trim().toLowerCase();
+    let mode = validModes.has(rawDiskMode) ? rawDiskMode : (validModes.has(rawEnvMode) ? rawEnvMode : (after > 0 ? 'dispatch' : 'off'));
+    if (after <= 0 && mode !== 'dispatch') mode = 'off';
+    let strategy = validStrategies.has(String(disk.poolStrategy || '').toLowerCase()) ? String(disk.poolStrategy).toLowerCase() : 'smart';
+    let rules = (disk.poolRules && typeof disk.poolRules === 'object' && !Array.isArray(disk.poolRules)) ? { ...disk.poolRules } : {};
+    let excludedUids = Array.isArray(disk.poolExcludedUids) ? disk.poolExcludedUids.map(String).filter(Boolean) : [];
+    for (const uid of excludedUids) {
+      if (!rules[uid]) rules[uid] = { tier: 'exclude', weight: 1, reserve: 0 };
+      else rules[uid] = { ...rules[uid], tier: 'exclude' };
+    }
+    if (body && body.after !== undefined) {
+      const raw = Number(body.after);
+      after = Number.isFinite(raw) && raw > 0 ? Math.min(50, Math.floor(raw)) : 0;
+    }
+    if (body && body.mode !== undefined) {
+      const m = String(body.mode || '').trim().toLowerCase();
+      if (validModes.has(m)) {
+        mode = m;
+        if (m === 'off') after = 0;
+        else if (after <= 0) after = 10;
+      }
+    } else if (body && body.after !== undefined) {
+      mode = after > 0 ? (mode === 'failover' ? 'failover' : 'dispatch') : 'off';
+    }
+    if (body && body.strategy !== undefined) {
+      const s = String(body.strategy || '').trim().toLowerCase();
+      if (validStrategies.has(s)) strategy = s;
+    }
+    if (body && body.resetRules) {
+      rules = {};
+      excludedUids = [];
+      strategy = 'smart';
+    } else if (body && body.ruleUid) {
+      const id = String(body.ruleUid).trim();
+      if (id) {
+        const cur = rules[id] || { tier: excludedUids.includes(id) ? 'exclude' : 'auto', weight: 1, reserve: 0 };
+        const merged = normalizeRule({
+          tier: body.tier !== undefined ? body.tier : cur.tier,
+          weight: body.weight !== undefined ? body.weight : cur.weight,
+          reserve: body.reserve !== undefined ? body.reserve : cur.reserve,
+        });
+        if (merged) rules[id] = merged;
+        else delete rules[id];
+        excludedUids = Object.entries(rules).filter(([, r]) => r?.tier === 'exclude').map(([k]) => k);
+        if (body.strategy === undefined) {
+          const tVal = String(body.tier || '').toLowerCase();
+          const wVal = Number(body.weight);
+          const rVal = Number(body.reserve);
+          if (tVal === 'prefer' || tVal === 'backup' || (Number.isFinite(wVal) && wVal > 1) || (Number.isFinite(rVal) && rVal > 0)) {
+            strategy = 'manual';
+          }
+        }
+      }
+    } else if (body && body.rules && typeof body.rules === 'object') {
+      const nextRules = {};
+      for (const [k, v] of Object.entries(body.rules)) {
+        const id = String(k || '').trim();
+        const norm = normalizeRule(v);
+        if (id && norm) nextRules[id] = norm;
+      }
+      rules = nextRules;
+      excludedUids = Object.entries(rules).filter(([, r]) => r?.tier === 'exclude').map(([k]) => k);
+    } else if (body && body.toggleExcludeUid) {
+      const id = String(body.toggleExcludeUid).trim();
+      if (id) {
+        const set = new Set(excludedUids);
+        if (body.exclude !== false) {
+          set.add(id);
+          rules[id] = normalizeRule({ ...(rules[id] || {}), tier: 'exclude' }) || { tier: 'exclude', weight: 1, reserve: 0 };
+        } else {
+          set.delete(id);
+          if (rules[id]?.tier === 'exclude') {
+            const norm = normalizeRule({ ...rules[id], tier: 'auto' });
+            if (norm) rules[id] = norm;
+            else delete rules[id];
+          }
+        }
+        excludedUids = [...set];
+      }
+    } else if (body && Array.isArray(body.excludedUids)) {
+      excludedUids = [...new Set(body.excludedUids.map((u) => String(u || '').trim()).filter(Boolean))];
+    }
+    const written = updateProjectEnv(projectRoot, 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER', after > 0 ? String(after) : '');
+    updateProjectEnv(projectRoot, 'WORKBUDDY_POOL_MODE', mode === 'off' ? '' : mode);
+    writeStatePatchAtomic({
+      poolMode: mode,
+      poolStrategy: strategy === 'smart' ? null : strategy,
+      poolRules: Object.keys(rules).length ? rules : null,
+      poolExcludedUids: excludedUids.length ? excludedUids : null,
+    });
+    syncWatchdog(after);
+    await client.setPoolConfig({
+      mode,
+      strategy,
+      failoverAfter: after,
+      excludedUids,
+      rules,
+    }, AbortSignal.timeout(3000)).catch(() => null);
+    return {
+      source: 'local',
+      after,
+      mode,
+      strategy,
+      rules,
+      excludedUids,
+      saved: written.ok,
+      envFile: written.file,
+      ...(written.ok ? {} : { error: written.error }),
+    };
+  };
+
   // ── 6. HTTP 数据面（入口页用） ─────────────────────────────────────────
   if (config.routes) {
     /*
@@ -3126,6 +3487,29 @@ export function apply(ctx, rawConfig = {}) {
       currentVersion: PLUGIN_VERSION,
       stateDir: join(runtimeDataDir(), 'plugin-updates'),
       log: (msg, error) => log(`${msg}${error ? ': ' + (error?.message || error) : ''}`),
+      /*
+       * 更新/回滚落盘后自动重启桥（以及正在运行的控制台），用户不用再手动
+       * 重启；插件宿主侧的新代码由 dsh 热重启加载。
+       */
+      onApplied: async () => {
+        const out = {};
+        const bridgeProbe = await supervisor.probe().catch(() => null);
+        if (bridgeProbe && (bridgeProbe.state === 'running' || bridgeProbe.state === 'starting')) {
+          const res = await supervisor.ensure({ restart: true, readyTimeoutMs: config.autoStartTimeoutMs });
+          state.bridgeAliveAt = 0;
+          out.bridge = { ok: res.ok === true, restarted: res.ok === true, pid: res.health?.pid || null, error: res.error || '' };
+          if (!res.ok) log(`更新后自动重启桥失败：${res.error || '未知错误'}`);
+        } else {
+          out.bridge = { ok: true, restarted: false, skipped: true };
+        }
+        const consoleProbe = await consoleSupervisor.probe({ cached: true }).catch(() => null);
+        if (consoleProbe?.state === 'running') {
+          const res = await consoleSupervisor.ensure({});
+          out.console = { ok: res.ok === true, restarted: res.restartedForBuild === true, error: res.error || '' };
+          if (!res.ok) log(`更新后自动重启控制台失败：${res.error || '未知错误'}`);
+        }
+        return out;
+      },
     });
     /* 插件卸载时显式停掉下载缓存周期清理定时器（stopCleanup 幂等） */
     if (typeof ctx.effect === 'function') {
@@ -3169,26 +3553,42 @@ getAutoSwitch: () => ({
     : '',
 }),
 setAutoSwitch: async (after) => {
-  const value = Number(after) > 0 ? String(Math.floor(after)) : '';
+  const cleanAfter = Number(after) > 0 ? Math.floor(after) : 0;
+  const value = cleanAfter > 0 ? String(cleanAfter) : '';
   const written = updateProjectEnv(projectRoot, 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER', value);
   /* 立刻改内存里的配置：`.env` 只在启动时读一次，不重读的话要等重启 */
-  config.accountFailoverAfter = Number(after) > 0 ? Math.floor(after) : 0;
+  config.accountFailoverAfter = cleanAfter;
   /*
    * 开/关的转变要立刻安排看门狗：它在启动时按阈值决定要不要起定时器，
    * 现在值变了必须同步 —— 否则"开了但不起作用"要等到下次重启。
    * 关到 0 时必须把已有定时器停掉（旧实现只调 start，<=0 直接 return，定时器空转）。
    */
-  if (Number(after) > 0) {
+  if (cleanAfter > 0) {
     try { startAccountFailoverWatchdog(); } catch { /* 已在跑就忽略 */ }
   } else {
     try { stopAccountFailoverWatchdog(); } catch { /* 没有定时器就忽略 */ }
   }
+  try {
+    const probed = await consoleSupervisor.probe().catch(() => null);
+    if (probed?.state === 'running') {
+      await fetch(`${consoleSupervisor.url}/api/pool/config`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-workbuddy-panel': '1' },
+        body: JSON.stringify({ after: cleanAfter }),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => null);
+    } else {
+      await client.setPoolConfig({ failoverAfter: cleanAfter }, AbortSignal.timeout(3000)).catch(() => null);
+    }
+  } catch { /* 桥或控制台暂不可用时仍保留 .env 写入结果 */ }
   return {
     saved: written.ok,
     envFile: written.file,
     ...(written.ok ? {} : { error: written.error }),
   };
 },
+getPoolConfig,
+setPoolConfig,
 onUpstreamMutation: invalidateUpstreamCaches,
         readPrefs: readModelPrefs,
         onWritePrefs: writeModelPrefs,
@@ -3205,6 +3605,26 @@ onUpstreamMutation: invalidateUpstreamCaches,
       ctx.effect(() => disposeRoutes, 'workbuddy.panel-routes');
     });
   }
+
+  // ── 6b. dsh-go 原生插槽与面板（仅在宿主挂载 dshGo 服务时激活） ──────────────
+  // 绝不把 dshGo 放进顶层 inject，也绝不写 'dshGo?'，保持桌面 DSH Web 零改动。
+  registerDshGo(ctx, {
+    snapshot,
+    supervisor,
+    client,
+    adapter,
+    config,
+    getPoolConfig,
+    setPoolConfig,
+    readLimits,
+    readDefaultModel,
+    saveDefaultModel,
+    notifyAdaptersUpdated,
+    invalidateUpstreamCaches,
+    syncBridgeAccountConfig,
+    refreshAfterBridgeChange,
+    log,
+  });
 
   // ── 7. 后台把桥与控制台拉起来（不阻塞插件加载） ────────────────────────
   /**

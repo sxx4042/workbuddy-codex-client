@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildSpawnNodeEnv, resolveStableNode } from '../lib/node-runtime.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -33,14 +34,13 @@ async function serverUp() {
 }
 
 function launch(script) {
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.NODE_OPTIONS;
-  const child = spawn(process.execPath, [join(ROOT, 'tools', script)], {
+  const nodeExe = resolveStableNode();
+  const child = spawn(nodeExe, [join(ROOT, 'tools', script)], {
     cwd: ROOT,
     detached: true,
     windowsHide: true,
     stdio: 'ignore',
-    env: cleanEnv,
+    env: buildSpawnNodeEnv(nodeExe),
   });
   child.on('error', () => { /* 启动失败由后续端口检查 / 日志暴露 */ });
   child.unref();
@@ -67,14 +67,13 @@ if (process.platform === 'win32' && !process.env.WORKBUDDY_NO_TRAY) {
 }
 
 if (!process.env.WORKBUDDY_NO_OPEN) {
-  const openEnv = { ...process.env };
-  delete openEnv.NODE_OPTIONS;
-  spawnSync(process.execPath, [join(ROOT, 'tools', 'tray-actions.mjs'), 'open'], {
+  const openNodeExe = resolveStableNode();
+  spawnSync(openNodeExe, [join(ROOT, 'tools', 'tray-actions.mjs'), 'open'], {
     cwd: ROOT,
     windowsHide: true,
     stdio: 'ignore',
     timeout: 8000,
-    env: openEnv,
+    env: buildSpawnNodeEnv(openNodeExe),
   });
 }
 

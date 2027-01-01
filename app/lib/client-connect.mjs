@@ -35,6 +35,10 @@ import config, { hardenTokenFile } from '../config.mjs';
 import { bridgeHealth, bridgeModels } from './diagnostics.mjs';
 import { readModelPrefs as readSharedModelPrefs } from './model-prefs.mjs';
 import { readCodexModels, effortSelection } from './codex-models.mjs';
+import {
+  TABBIT_INSTRUCTIONS, TABBIT_MODEL_ID, isTabbitClient, isTabbitModel,
+  probeTabbitGateway, tabbitModelInfo,
+} from './tabbit-gateway.mjs';
 
 /**
  * 模块加载时记下的家目录。**只作为兜底** —— 真正算路径时要用调用那一刻的
@@ -107,6 +111,17 @@ function opencodeGlobalDir() {
   const xdg = process.env.XDG_CONFIG_HOME;
   const base = xdg && xdg.trim() ? xdg.trim() : join(homeDir(), '.config');
   return join(base, 'opencode');
+}
+
+/**
+ * Pi coding agent 的配置目录。
+ *
+ * 官方通过 `PI_CODING_AGENT_DIR` 重定位（`--agent-dir` 也是在启动时设它），
+ * 未设置时默认 `~/.pi/agent`。
+ */
+function piAgentDir() {
+  const env = process.env.PI_CODING_AGENT_DIR;
+  return env && env.trim() ? env.trim() : join(homeDir(), '.pi', 'agent');
 }
 
 /**
@@ -186,6 +201,20 @@ export const CONNECT_CLIENTS = [
       }
       return join(dir, 'opencode.json');
     },
+    e2e: false,
+  },
+  {
+    /**
+     * Pi coding agent：只写 `$PI_CODING_AGENT_DIR/models.json` 里的
+     * `providers.workbuddy`，不碰 `settings.json`（保留用户已有的默认 provider、
+     * 扩展与 compaction 等偏好；在 Pi 里通过 `/model` 或 `--model workbuddy/<id>` 选择）。
+     */
+    id: 'pi',
+    label: 'Pi',
+    format: 'json',
+    overrideEnv: 'WORKBUDDY_PI_MODELS',
+    clientEnv: 'PI_CODING_AGENT_DIR',
+    defaultPath: () => join(piAgentDir(), 'models.json'),
     e2e: false,
   },
   {
@@ -920,6 +949,76 @@ function mergeOpencode(text, ctx) {
   return merged;
 }
 
+const PI_EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function piThinkingLevelMap(m) {
+  if (!Array.isArray(m.efforts)) return null;
+  const allowed = new Set(m.efforts.filter((e) => PI_EFFORT_ORDER.includes(e)));
+  if (!allowed.size) return null;
+  const tmap = {};
+  if (m.canDisableThinking === true) tmap.off = 'off';
+  else if (m.onlyReasoning === true) tmap.off = null;
+  for (const lvl of ['minimal', 'low', 'medium', 'high']) {
+    tmap[lvl] = allowed.has(lvl) ? lvl : null;
+  }
+  for (const lvl of ['xhigh', 'max']) {
+    if (allowed.has(lvl)) tmap[lvl] = lvl;
+  }
+  return tmap;
+}
+
+/** 段落合并：Pi 的 `models.json`。仅管理 `providers.workbuddy`，不动 `settings.json`。 */
+function mergePi(text, ctx) {
+  const parsed = jsonParseSmart(text ?? '{}', 'models.json');
+  const providersValue = parsed.ok && parsed.value && typeof parsed.value === 'object'
+    ? parsed.value.providers
+    : undefined;
+  const providersBlocked = providersValue !== undefined
+    && (providersValue === null || typeof providersValue !== 'object' || Array.isArray(providersValue));
+
+  const rawModels = Array.isArray(ctx.models) ? [...ctx.models] : [];
+  if (ctx.model && !rawModels.some((m) => m && m.id === ctx.model)) {
+    rawModels.push({ id: ctx.model, name: ctx.model, context: 128000, maxOutput: 8192 });
+  }
+  const models = [];
+  const seen = new Set();
+  for (const m of rawModels) {
+    if (!m || !m.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    const tmap = piThinkingLevelMap(m);
+    const reasoning = m.reasoning === true || Boolean(tmap);
+    const entry = {
+      id: m.id,
+      name: m.name || m.id,
+      reasoning,
+      input: m.images === true ? ['text', 'image'] : ['text'],
+      contextWindow: m.context || 128000,
+      maxTokens: m.maxOutput || 8192,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    if (tmap) entry.thinkingLevelMap = tmap;
+    models.push(entry);
+  }
+
+  const patch = providersBlocked
+    ? {}
+    : {
+      'providers.workbuddy': {
+        name: 'WorkBuddy (local bridge)',
+        baseUrl: ctx.baseUrlOpenAI,
+        api: 'openai-completions',
+        apiKey: ctx.token,
+        compat: { supportsStore: false, supportsDeveloperRole: false },
+        models,
+      },
+    };
+  const merged = mergeByPaths(text, patch);
+  if (providersBlocked && Array.isArray(merged.skipped)) {
+    merged.skipped.push('providers.workbuddy');
+  }
+  return merged;
+}
+
 /**
  * 通用 JSON 合并：给一组键路径 → 值，改完重新序列化。
  *
@@ -1352,6 +1451,20 @@ function makeCatalogEntry(template, model, prev = null) {
   delete entry.tool_mode;
   delete entry.multi_agent_version;
   delete entry.web_search_tool_type;
+  /*
+   * 页问没有原生 function calling：网关把工具定义写进提示词，再解析正文里的
+   * <tool_call> 标签。这里必须覆盖模板的 base_instructions，不能继承普通桥的
+   * “不要用正文写工具调用”，否则 Codex 永远不会发出网关认得的结构。
+   */
+  if (model.tabbitGateway === true) {
+    entry.base_instructions = TABBIT_INSTRUCTIONS;
+    if (entry.model_messages && typeof entry.model_messages === 'object') {
+      entry.model_messages = { ...entry.model_messages, instructions_template: TABBIT_INSTRUCTIONS };
+    }
+    entry.supports_parallel_tool_calls = false;
+    entry.input_modalities = ['text'];
+    entry.experimental_supported_tools = [];
+  }
 
   const levels = reasoningLevels(model.efforts);
   if (levels) {
@@ -1397,7 +1510,7 @@ function makeCatalogEntry(template, model, prev = null) {
   }
 
   // 系统提示 = 来源模板（原样保留）+ 桥补充说明（理由见 `catalogInstructions`）
-  if (entry.model_messages && typeof entry.model_messages === 'object') {
+  if (entry.model_messages && typeof entry.model_messages === 'object' && model.tabbitGateway !== true) {
     entry.model_messages = { ...entry.model_messages, instructions_template: catalogInstructions(template, model) };
   }
 
@@ -1542,6 +1655,7 @@ function planMerge(client, text, ctx) {
   if (client.format === 'toml') return mergeCodex(text, ctx);
   if (client.id === 'claude') return mergeClaude(text, ctx);
   if (client.id === 'opencode') return mergeOpencode(text, ctx);
+  if (client.id === 'pi') return mergePi(text, ctx);
   return { error: `未知客户端格式：${client.id}` };
 }
 
@@ -1734,7 +1848,10 @@ function writeCatalogCache(models, opts = {}) {
  *   bridge: { up: boolean, authRejected: boolean } }>}
  */
 export async function buildConnectBase() {
-  const [health, catalog] = await Promise.all([bridgeHealth(), bridgeModels(8000)]);
+  const [health, catalog, tabbit] = await Promise.all([
+    bridgeHealth(), bridgeModels(8000),
+    probeTabbitGateway().catch((error) => ({ available: false, error: String(error?.message || error) })),
+  ]);
   const featured = new Set(health.body?.models || []);
   const all = catalog.models || [];
   const catalogById = new Map();
@@ -1791,6 +1908,9 @@ export async function buildConnectBase() {
        */
       efforts: Array.isArray(m.reasoning_efforts) ? m.reasoning_efforts : null,
       onlyReasoning: m.only_reasoning === true,
+      canDisableThinking: m.can_disable_thinking === true,
+      reasoning: m.supports_reasoning === true || m.capabilities?.reasoning === true,
+      images: m.supports_images === true || m.capabilities?.vision === true,
     });
   }
   const models = all
@@ -1868,6 +1988,12 @@ export async function buildConnectBase() {
       up: health.running === true,
       authRejected: health.authRejected === true,
     },
+    /**
+     * 页问网关是 Codex 的额外可选上游，不进入 bridge 的 models/catalogById：
+     * 其它客户端、普通聊天模型下拉都不应该看到一个只有 Codex 才能走的模型。
+     * 恒有本对象（未运行时 available:false），供 Codex 界面展示与校验。
+     */
+    tabbit: { ...tabbit, model: tabbitModelInfo() },
   };
 }
 
@@ -1893,8 +2019,14 @@ export function defaultModelFor(base, clientId) {
  *
  * 桥没起来（目录为空）时**放行**：那时本就退回配置默认，且「先写配置再启桥」是合理顺序。
  */
-export function assertModelKnown(model, base) {
+export function assertModelKnown(model, base, clientId) {
   if (!model) return null;                                        // 没显式选 → 用默认，永远合法
+  if (isTabbitModel(model)) {
+    if (!isTabbitClient(clientId)) return `未知的模型：${model}（不在当前目录里）；页问仅可用于 Codex`;
+    if (base?.tabbit?.available === true) return null;
+    const why = base?.tabbit?.error ? `：${base.tabbit.error}` : '';
+    return `页问网关不可用${why}；请先启动 tabbit-gateway（默认 http://127.0.0.1:8795），再重试`;
+  }
   if (!base || !base.catalogIds || base.catalogIds.size === 0) return null; // 无目录可校
   if (base.catalogIds.has(model)) return null;
   return `未知的模型：${model}（不在当前目录里）；请在控制台确认可用模型，或启动桥后重试`;
@@ -1906,10 +2038,17 @@ export function assertModelKnown(model, base) {
  * 与单个版本同样的判据，但把**所有**不认识的 id 一次报全 —— 一次只报一个，
  * 用户要来回试好几遍。返回 `null` 或可直接展示的错误串。
  */
-export function assertModelsKnown(models, base) {
+export function assertModelsKnown(models, base, clientId) {
   if (!Array.isArray(models) || models.length === 0) return null;
+  if (models.includes(TABBIT_MODEL_ID)) {
+    if (!isTabbitClient(clientId)) return `未知的模型：${TABBIT_MODEL_ID}（不在当前目录里）；页问仅可用于 Codex`;
+    if (base?.tabbit?.available !== true) {
+      const why = base?.tabbit?.error ? `：${base.tabbit.error}` : '';
+      return `页问网关不可用${why}；请先启动 tabbit-gateway（默认 http://127.0.0.1:8795），再重试`;
+    }
+  }
   if (!base || !base.catalogIds || base.catalogIds.size === 0) return null;
-  const bad = models.filter((m) => m && !base.catalogIds.has(m));
+  const bad = models.filter((m) => m && m !== TABBIT_MODEL_ID && !base.catalogIds.has(m));
   if (!bad.length) return null;
   return `未知的模型：${bad.join(' / ')}（不在当前目录里）；请在控制台确认可用模型，或启动桥后重试`;
 }
@@ -1932,6 +2071,7 @@ export function resolveModelSelection(base, ids) {
     if (seen.has(id)) continue;
     seen.add(id);
     const meta = base.catalogById?.get(id)
+      || (isTabbitModel(id) ? ({ ...(base.tabbit?.model || tabbitModelInfo()), tabbitGateway: true }) : null)
       || (base.models || []).find((m) => m.id === id)
       || { id, name: id, context: 128000, maxOutput: 8192, metadataUnknown: true };
     out.push(meta);
@@ -1951,9 +2091,17 @@ export function contextForClient(base, clientId, chosen, selection) {
   const model = chosen || defaultModelFor(base, clientId);
   if (!models.some((m) => m.id === model)) {
     const meta = base.catalogById?.get(model)
+      || (isTabbitModel(model) ? ({ ...(base.tabbit?.model || tabbitModelInfo()), tabbitGateway: true }) : null)
       || { id: model, name: model, context: 128000, maxOutput: 8192, metadataUnknown: true };
     models = [...models, meta];
   }
+  /*
+   * Codex 的一个 provider 只有一个 base_url，却会用所选目录里的任一模型。
+   * 只要选择里含页问，就统一走网关 —— 它也把其它模型透明代理到 WorkBuddy 桥；
+   * 否则用户在 Codex 里切回 WorkBuddy 模型会打到不懂 tabbit/default 的桥。其它客户端永远不切换。
+   */
+  const useTabbitGateway = isTabbitClient(clientId) && models.some((m) => isTabbitModel(m.id));
+  const codexBaseUrl = useTabbitGateway && base.tabbit?.baseUrl ? base.tabbit.baseUrl : base.baseUrlOpenAI;
   // 一次读偏好即可（循环里不再逐模型读文件）
   let sharedPrefs = null;
   if (clientId === 'claude') {
@@ -1973,7 +2121,7 @@ export function contextForClient(base, clientId, chosen, selection) {
   }
   return {
     token: base.token,
-    baseUrlOpenAI: base.baseUrlOpenAI,
+    baseUrlOpenAI: codexBaseUrl,
     baseUrlAnthropic: base.baseUrlAnthropic,
     model,
     models,
@@ -2024,6 +2172,31 @@ export function codexManagerView(base) {
       efforts: sel ? sel.efforts : null,
       defaultEffort: sel ? sel.defaultEffort : null,
       selected: current.has(m.id),
+    });
+  }
+  /*
+   * 页问始终列出（即使网关没起），这样已保存的选择不会在界面里消失、也不会被
+   * 下一次保存误删；未运行/未勾选时由前端禁止选中或设为主模型。
+   */
+  if (!models.some((m) => m.id === TABBIT_MODEL_ID)) {
+    const info = base.tabbit?.model || tabbitModelInfo();
+    const available = base.tabbit?.available === true;
+    const note = available
+      ? `页问网关 ${base.tabbit.url || ''} · 对话模式 · 纯文本；单次输入约 19,000 字符，超长历史由网关裁剪或摘要；工具调用经正文协议转换`
+      : (base.tabbit?.error || '页问网关未运行（默认 http://127.0.0.1:8795）');
+    models.push({
+      id: TABBIT_MODEL_ID,
+      name: info.name || TABBIT_MODEL_ID,
+      context: Number(info.context) || 64000,
+      maxOutput: Number(info.maxOutput) || 8192,
+      reasoning: false,
+      measuredEfforts: [],
+      efforts: [],
+      defaultEffort: null,
+      selected: current.has(TABBIT_MODEL_ID),
+      available,
+      note,
+      provider: 'tabbit',
     });
   }
   return {
@@ -2519,11 +2692,17 @@ export function verifyWritten(client, ctx) {
       ...(ctx.outputWindow > 0 ? [['env.CLAUDE_CODE_MAX_OUTPUT_TOKENS', String(ctx.outputWindow)]] : []),
       ...(ctx.anthropicFastModel ? [['env.ANTHROPIC_DEFAULT_HAIKU_MODEL', ctx.anthropicFastModel]] : []),
     ]
-    : [
-      ['provider.workbuddy.options.baseURL', ctx.baseUrlOpenAI],
-      ['provider.workbuddy.options.apiKey', ctx.token],
-      ['model', `workbuddy/${ctx.model}`],
-    ];
+    : client.id === 'pi'
+      ? [
+        ['providers.workbuddy.baseUrl', ctx.baseUrlOpenAI],
+        ['providers.workbuddy.api', 'openai-completions'],
+        ['providers.workbuddy.apiKey', ctx.token],
+      ]
+      : [
+        ['provider.workbuddy.options.baseURL', ctx.baseUrlOpenAI],
+        ['provider.workbuddy.options.apiKey', ctx.token],
+        ['model', `workbuddy/${ctx.model}`],
+      ];
   const bad = need.filter(([p, v]) => getPath(root, p) !== v).map(([p]) => p);
 
   // 多模型：声明的模型一个都不能少（少一个 = TUI/选择器里选不到它）
@@ -2533,6 +2712,10 @@ export function verifyWritten(client, ctx) {
       const missing = ids.filter((i) => !listed.has(i));
       if (missing.length) bad.push(`modelPicker 里的 ${missing.join(' / ')}`);
     }
+  } else if (client.id === 'pi') {
+    const declared = new Set((getPath(root, 'providers.workbuddy.models') || []).map((m) => m?.id).filter(Boolean));
+    const missing = ids.filter((i) => !declared.has(i));
+    if (missing.length) bad.push(`providers.workbuddy.models 里的 ${missing.join(' / ')}`);
   } else {
     const declared = new Set(Object.keys(getPath(root, 'provider.workbuddy.models') || {}));
     const missing = ids.filter((i) => !declared.has(i));
@@ -2650,6 +2833,10 @@ function readModelFromConfig(client) {
   const parsed = jsonParseSmart(text, clientPath(client));
   if (!parsed.ok) return '';
   if (client.id === 'claude') return String(getPath(parsed.value, 'env.ANTHROPIC_MODEL') || '');
+  if (client.id === 'pi') {
+    const list = getPath(parsed.value, 'providers.workbuddy.models');
+    return Array.isArray(list) && list[0]?.id ? String(list[0].id) : '';
+  }
   return String(getPath(parsed.value, 'model') || '').replace(/^workbuddy\//, '');
 }
 
@@ -2664,9 +2851,9 @@ function readTokenFromConfig(client) {
   }
   const parsed = jsonParseSmart(text, clientPath(client));
   if (!parsed.ok) return null;
-  return client.id === 'claude'
-    ? getPath(parsed.value, 'env.ANTHROPIC_API_KEY') || null
-    : getPath(parsed.value, 'provider.workbuddy.options.apiKey') || null;
+  if (client.id === 'claude') return getPath(parsed.value, 'env.ANTHROPIC_API_KEY') || null;
+  if (client.id === 'pi') return getPath(parsed.value, 'providers.workbuddy.apiKey') || null;
+  return getPath(parsed.value, 'provider.workbuddy.options.apiKey') || null;
 }
 
 /**
@@ -2743,6 +2930,9 @@ export function clientMode(client) {
       return 'native';
     }
   }
+  if (client.id === 'pi') {
+    return getPath(root, 'providers.workbuddy') ? 'bridge' : 'native';
+  }
   return getPath(root, 'provider.workbuddy') ? 'bridge' : 'native';
 }
 
@@ -2770,6 +2960,10 @@ export function currentModelFor(client) {
   }
   const parsed = jsonParseSmart(text, clientPath(client));
   if (!parsed.ok) return null;
+  if (client.id === 'pi') {
+    // models.json 不保存全局默认模型，默认选择留在 settings.json 里由用户掌控
+    return null;
+  }
   const raw = client.id === 'claude'
     ? getPath(parsed.value, 'env.ANTHROPIC_MODEL')
     : getPath(parsed.value, 'model');
@@ -2792,7 +2986,7 @@ export function currentModelFor(client) {
 export function resolveModelChoice(base, client, explicit) {
   if (explicit) return explicit;
   const fromFile = currentModelFor(client);
-  if (fromFile && assertModelKnown(fromFile, base) === null) return fromFile;
+  if (fromFile && assertModelKnown(fromFile, base, client.id) === null) return fromFile;
   return null;
 }
 
@@ -2819,7 +3013,9 @@ export function currentModelsFor(client, base) {
   const path = clientPath(client);
   const text = readText(path);
   if (text === null) return [];
-  const known = (id) => !base || !base.catalogIds || base.catalogIds.size === 0 || base.catalogIds.has(id);
+  const known = (id) => !base || !base.catalogIds || base.catalogIds.size === 0
+    || base.catalogIds.has(id)
+    || (isTabbitClient(client.id) && isTabbitModel(id));
   let ids = [];
 
   if (client.format === 'toml') {
@@ -2835,6 +3031,9 @@ export function currentModelsFor(client, base) {
     if (client.id === 'claude') {
       ids = (getPath(root, 'modelPicker.options') || []).map((o) => o?.model).filter(Boolean);
       if (!ids.length && getPath(root, 'env.ANTHROPIC_MODEL')) ids = [getPath(root, 'env.ANTHROPIC_MODEL')];
+    } else if (client.id === 'pi') {
+      const list = getPath(root, 'providers.workbuddy.models');
+      ids = Array.isArray(list) ? list.map((m) => m?.id).filter(Boolean) : [];
     } else {
       ids = Object.keys(getPath(root, 'provider.workbuddy.models') || {});
       if (!ids.length && getPath(root, 'model')) ids = [String(getPath(root, 'model')).replace(/^workbuddy\//, '')];

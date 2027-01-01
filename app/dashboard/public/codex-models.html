@@ -214,6 +214,9 @@
           efforts: m.efforts ? m.efforts.slice() : null,
           defaultEffort: m.defaultEffort || null,
           selected: !!m.selected,
+          available: m.available !== false,
+          note: m.note || '',
+          provider: m.provider || '',
         };
       }),
       main: fromState.currentModel || null,
@@ -259,7 +262,7 @@
     if (!rows.length) {
       var empty = document.createElement('div');
       empty.className = 'cm-empty';
-      empty.textContent = draft.models.length ? '没有匹配的模型' : '桥没有返回任何可用的对话模型';
+      empty.textContent = draft.models.length ? '没有匹配的模型' : '桥和页问网关都没有返回可用的对话模型';
       listEl.appendChild(empty);
     }
     rows.forEach(function (m) {
@@ -268,7 +271,11 @@
 
       var cbWrap = document.createElement('div'); cbWrap.className = 'cm-check';
       var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = m.selected;
-      cb.title = m.selected ? '取消勾选：从 Codex 的模型清单里移除' : '勾选：写进 Codex 的模型清单';
+      // 已勾选的离线模型（例如暂时停掉的页问网关）仍允许取消勾选，不能把用户锁在旧配置里。
+      cb.disabled = m.available === false && !m.selected;
+      cb.title = m.available === false
+        ? (m.selected ? '页问网关当前不可用；可以取消勾选，启动网关后再重新勾选' : (m.note || '页问网关未运行'))
+        : (m.selected ? '取消勾选：从 Codex 的模型清单里移除' : '勾选：写进 Codex 的模型清单');
       cb.addEventListener('change', function () {
         m.selected = cb.checked;
         if (m.selected) { if (!draft.main) draft.main = m.id; }
@@ -288,12 +295,20 @@
       if (draft.main === m.id && m.selected) {
         var mainTag = document.createElement('span'); mainTag.className = 'cm-tag info'; mainTag.textContent = '主模型'; title.appendChild(mainTag);
       }
+      if (m.available === false) {
+        var offTag = document.createElement('span'); offTag.className = 'cm-tag warn'; offTag.textContent = '网关未运行'; title.appendChild(offTag);
+      }
       body.appendChild(title);
 
       var meta = document.createElement('div'); meta.className = 'cm-meta';
       meta.textContent = '上下文 ' + fmtK(m.context) + ' · 最大输出 ' + fmtK(m.maxOutput) +
-        (m.reasoning ? ' · 实测档位 ' + m.measuredEfforts.join(' / ') : ' · 非推理模型（无思考档位）');
+        (m.reasoning ? ' · 实测档位 ' + m.measuredEfforts.join(' / ') : ' · 非推理模型（无思考档位）') +
+        (m.provider === 'tabbit' ? ' · 页问对话模式 · 文本化工具调用' : '');
       body.appendChild(meta);
+      if (m.note) {
+        var noteEl = document.createElement('div'); noteEl.className = 'cm-meta'; noteEl.textContent = m.note;
+        body.appendChild(noteEl);
+      }
 
       if (m.reasoning && m.measuredEfforts && m.measuredEfforts.length) {
         var eff = document.createElement('div'); eff.className = 'cm-efforts';
@@ -336,8 +351,9 @@
       var rl = document.createElement('label');
       rl.className = 'cm-radio' + (draft.main === m.id && m.selected ? ' on' : '');
       var rb = document.createElement('input'); rb.type = 'radio'; rb.name = 'cm-main'; rb.checked = (draft.main === m.id && m.selected);
-      rb.disabled = !m.selected;
-      rb.title = m.selected ? '把 Codex 的主模型设为它' : '先勾选这个模型才能设为主模型';
+      rb.disabled = !m.selected || m.available === false;
+      rb.title = m.available === false ? '页问网关未运行，不能设为当前主模型'
+        : (m.selected ? '把 Codex 的主模型设为它' : '先勾选这个模型才能设为主模型');
       rb.addEventListener('change', function () { if (m.selected) { draft.main = m.id; renderAll(); } });
       rl.appendChild(rb);
       var rlt = document.createElement('span'); rlt.textContent = '主模型'; rl.appendChild(rlt);
@@ -351,6 +367,7 @@
     $('count').textContent = '已勾选 ' + selected + ' / ' + draft.models.length + ' 个' + (filterText.trim() ? ' · 显示 ' + rows.length + ' 个' : '');
     var note = $('note');
     note.textContent = '思考档位来自桥的实测表；没勾的档位不会出现在 Codex 的选择器里。' +
+      '页问 Tabbit 经 127.0.0.1:8795 的本地网关（对话模式，纯文本工具协议）接入；网关没运行时不能新勾选或设为主模型。' +
       '「保存并应用」会先存偏好（~/.workbuddy-bridge/codex-models.json），再把上面勾选的模型写进 Codex，并真的打一次桥做验证。' +
       '不勾选主模型时，会把第一个勾选的模型设为主模型。';
   }
@@ -373,6 +390,16 @@
     var checked = draft.models.filter(function (m) { return m.selected; });
     if (!checked.length) { setMsg('至少勾选一个模型', 'err'); return; }
     var main = checked.some(function (m) { return m.id === draft.main; }) ? draft.main : checked[0].id;
+    var offline = checked.filter(function (m) { return m.available === false; });
+    if (offline.length) {
+      setMsg('页问网关当前未运行：请先启动 tabbit-gateway，或取消勾选 ' + offline.map(function (m) { return m.id; }).join(' / '), 'err');
+      return;
+    }
+    if (!checked.some(function (m) { return m.id === main && m.available !== false; })) {
+      setMsg('当前主模型不可用，请重新选择一个可用模型作为主模型', 'err');
+      return;
+    }
+    var usesTabbit = checked.some(function (m) { return m.provider === 'tabbit'; });
     var prefs = {};
     draft.models.forEach(function (m) {
       if (!m.reasoning || !m.measuredEfforts || !m.measuredEfforts.length) return;
@@ -391,7 +418,11 @@
       if (cat) parts.push('新增 ' + (cat.added || []).length + ' 个、更新 ' + (cat.refreshed || []).length + ' 个、移除 ' + (cat.removed || []).length + ' 个');
       else if (res && res.catalogSkipped) parts.push('目录未改动：' + res.catalogSkipped);
       if (res && res.changed) parts.push('配置文件已写入');
-      if (res && res.auth) parts.push(res.auth.ok ? '桥验证通过' : ('桥验证失败：' + (res.auth.error || res.auth.message || '未知原因')));
+      if (res && res.auth) {
+        parts.push(res.auth.ok
+          ? (usesTabbit ? '本地网关验证通过' : '桥验证通过')
+          : ((usesTabbit ? '网关验证失败：' : '桥验证失败：') + (res.auth.reason || res.auth.error || res.auth.message || '未知原因')));
+      }
       return load().then(function () {
         setMsg('已应用到 Codex' + (parts.length ? '：' + parts.join('；') : ''), 'ok');
       });
@@ -406,8 +437,11 @@
   $('search').addEventListener('input', function (e) { filterText = e.target.value || ''; renderList(); });
   $('btn-all').addEventListener('click', function () {
     if (!draft) return;
-    visibleModels().forEach(function (m) { m.selected = true; });
-    if (!draft.main) { var first = draft.models.filter(function (m) { return m.selected; })[0]; draft.main = first ? first.id : null; }
+    visibleModels().forEach(function (m) { if (m.available !== false) m.selected = true; });
+    if (!draft.main || !draft.models.some(function (m) { return m.id === draft.main && m.selected && m.available !== false; })) {
+      var first = draft.models.filter(function (m) { return m.selected && m.available !== false; })[0];
+      draft.main = first ? first.id : null;
+    }
     renderAll();
   });
   $('btn-none').addEventListener('click', function () {

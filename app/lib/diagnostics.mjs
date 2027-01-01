@@ -5,7 +5,7 @@
  * 所有函数都只读凭据用于判定，绝不返回令牌明文。
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import {
   defaultExecutableCandidates,
@@ -492,6 +492,41 @@ export async function probeModel(model, { timeoutMs = 30_000, inputTokens } = {}
   }
 }
 
+export function summarizeAuthFiles(dirs, activeAuth, { pluginActive = false, readdir = readdirSync } = {}) {
+  const authEntries = [];
+  const seenAuthPaths = new Set();
+  for (const d of dirs) {
+    try {
+      for (const f of readdir(d).filter((x) => x.endsWith('.info'))) {
+        const full = join(d, f);
+        const key = normalizePath(full);
+        if (seenAuthPaths.has(key)) continue;
+        seenAuthPaths.add(key);
+        authEntries.push({ name: f, path: full, dir: d });
+      }
+    } catch { /* 目录不存在 */ }
+  }
+  const authNameCount = new Map();
+  for (const f of authEntries) authNameCount.set(f.name, (authNameCount.get(f.name) || 0) + 1);
+  const names = authEntries.map((f) => (authNameCount.get(f.name) > 1
+    ? `${f.name}（${shortAuthDir(f.dir)}）`
+    : f.name));
+  const activeBase = String(activeAuth || '').split(/[\\/]/).pop();
+  const activeLabel = (authNameCount.get(activeBase) || 0) > 1
+    ? `${activeBase}（${shortAuthDir(dirname(activeAuth))}）`
+    : activeBase;
+  const dir = dirs.join(' / ');
+  return {
+    status: names.length === 0 ? (pluginActive ? 'ok' : 'fail') : names.length > 1 ? 'warn' : 'ok',
+    detail: names.length ? names.join('  ·  ') : (pluginActive ? '无桌面端登录文件（当前使用插件登录）' : `目录为空：${dir}`),
+    hint: names.length > 1
+      ? `存在多个账号快照，已固定使用 ${activeLabel}，避免选错账号`
+      : (names.length === 0 && !pluginActive
+        ? '安装并登录 WorkBuddy 桌面端；或在 dsh 插件里使用「插件登录」'
+        : ''),
+  };
+}
+
 /**
  * 列出登录目录下的**全部登录文件**及其可用性（**不折叠**：同一账号可能有多份）。
  *
@@ -502,6 +537,11 @@ export async function probeModel(model, { timeoutMs = 30_000, inputTokens } = {}
  * 但**隐藏/恢复**是按登录文件名写 `.state.json` 的，必须拿到同一账号名下的全部
  * 文件一起写（否则恢复后另一份快照仍标着隐藏、整行还是隐藏状态）。
  */
+function shortAuthDir(dir) {
+  const parts = String(dir || '').split(/[\\/]+/).filter(Boolean);
+  return parts.slice(-2).join(sep);
+}
+
 export async function listAccountFiles() {
   const active = effectiveAuthFile();
   const out = { dir: join(active, '..'), active, desktopAuth: config.workbuddy.authFile, desktopUid: '', accounts: [], keyError: null };
@@ -547,12 +587,8 @@ export async function listAccountFiles() {
    * `displayName`（文件名 + 所在目录的末两级，如 `workbuddy-desktop.info
    * （.workbuddy\auth）`）供展示用。
    */
-  const shortDir = (dir) => {
-    const parts = String(dir || '').split(/[\\/]+/).filter(Boolean);
-    return parts.slice(-2).join('\\');
-  };
   const displayName = (f) => (nameCount.get(f.name) > 1
-    ? `${f.name}（${shortDir(f.dir)}）`
+    ? `${f.name}（${shortAuthDir(f.dir)}）`
     : f.name);
 
   let key = null;
@@ -1146,9 +1182,9 @@ const QUOTA_BLOCK_MS = 3000;
  * 余额不是当前桥账号的」，否则会继续把上一个账号的余额显示在新账号下面
  * （issue #6 的第二段现象）。
  */
-let quotaCache = { at: 0, ttl: 0, value: null, account: '' };
-/** 同一时刻只允许一个上游请求在跑：多次轮询不会叠加成 N 个并发计费查询。 */
-let quotaInflight = null;
+let quotaCache = { at: 0, ttl: 0, value: null, account: '', port: 0 };
+/** 按桥端口去重：多桥并发轮询时不会把桥A 的计费查询复用给桥B。 */
+let quotaInflight = new Map(); // port → Promise
 /**
  * 「当前是哪一代」的计数。**只在 `invalidateQuotaCache()` 里自增。**
  *
@@ -1169,14 +1205,15 @@ let quotaGeneration = 0;
  * 「上一代」的 promise。
  */
 export function invalidateQuotaCache() {
-  quotaCache = { at: 0, ttl: 0, value: null, account: '' };
+  quotaCache = { at: 0, ttl: 0, value: null, account: '', port: 0 };
   quotaGeneration += 1;
-  quotaInflight = null;
+  quotaInflight.clear();
 }
 
 /** 真正去上游取一次（带 in-flight 去重）。永不 reject，失败按 null 缓存。 */
 function fetchQuota(timeoutMs, expectedAccount = '') {
-  if (quotaInflight) return quotaInflight;
+  const port = config.bridge.port;
+  if (quotaInflight.has(port)) return quotaInflight.get(port);
   const gen = quotaGeneration;
   const run = (async () => {
     let value = null;
@@ -1208,16 +1245,17 @@ function fetchQuota(timeoutMs, expectedAccount = '') {
         ttl: value ? QUOTA_TTL_MS : QUOTA_FAIL_TTL_MS,
         value,
         account: value && typeof value.account === 'string' ? value.account : '',
+        port,
       };
     }
     return value;
   })();
-  quotaInflight = run;
+  quotaInflight.set(port, run);
   /*
    * 只清自己那一个句柄：作废（换号/签到）之后可能已经发起新一代请求，
    * 旧请求结束时不能把新句柄清掉，否则并发去重会漏。
    */
-  run.finally(() => { if (quotaInflight === run) quotaInflight = null; });
+  run.finally(() => { if (quotaInflight.get(port) === run) quotaInflight.delete(port); });
   return run;
 }
 
@@ -1238,6 +1276,10 @@ function fetchQuota(timeoutMs, expectedAccount = '') {
  */
 export async function bridgeQuota({ force = false, expectedAccount = '' } = {}) {
   const wanted = typeof expectedAccount === 'string' ? expectedAccount.trim() : '';
+  const currentPort = config.bridge.port;
+  if (!force && quotaCache.at > 0 && quotaCache.port && quotaCache.port !== currentPort) {
+    invalidateQuotaCache();
+  }
   /*
    * 桌面端换号不会通知控制台；如果缓存里记着 A 账号，而桥现在服务的是 B，
    * 直接返回缓存就等于把 A 的余额挂在 B 头上。这里在读取前先按账号作废，
@@ -1554,25 +1596,12 @@ export async function diagnose() {
     pluginActive && noClient ? '未安装桌面端；当前使用插件登录' : clientInstall.detail,
     pluginActive && noClient ? '' : clientInstall.hint);
 
-  /* 与 listAccountFiles 同口径：新版共享目录 + 旧版平台目录都算。 */
+  /* 与 listAccountFiles 同口径：新版共享目录 + 旧版平台目录都算，同路径去重、同名标目录。 */
   const dirs = Array.isArray(config.workbuddy.authDirs)
     ? config.workbuddy.authDirs
     : [join(effectiveAuthFile(), '..')];
-  const names = [];
-  for (const d of dirs) {
-    try {
-      for (const f of readdirSync(d).filter((x) => x.endsWith('.info'))) names.push(f);
-    } catch { /* 目录不存在 */ }
-  }
-  const dir = dirs.join(' / ');
-  push('authfiles', '登录文件',
-    names.length === 0 ? (pluginActive ? 'ok' : 'fail') : names.length > 1 ? 'warn' : 'ok',
-    names.length ? names.join('  ·  ') : (pluginActive ? '无桌面端登录文件（当前使用插件登录）' : `目录为空：${dir}`),
-    names.length > 1
-      ? `存在多个账号快照，已固定使用 ${effectiveAuthFile().split(/[\\/]/).pop()}，避免选错账号`
-      : (names.length === 0 && !pluginActive
-        ? '安装并登录 WorkBuddy 桌面端；或在 dsh 插件里使用「插件登录」'
-        : ''));
+  const authFilesSummary = summarizeAuthFiles(dirs, effectiveAuthFile(), { pluginActive });
+  push('authfiles', '登录文件', authFilesSummary.status, authFilesSummary.detail, authFilesSummary.hint);
 
   const cred = await credentialStatus();
   if (pluginActive) {

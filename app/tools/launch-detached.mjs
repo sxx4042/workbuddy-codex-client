@@ -17,6 +17,7 @@ import { spawn } from 'node:child_process';
 import { openSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildSpawnNodeEnv, resolveStableNode } from '../lib/node-runtime.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const outLog = join(ROOT, 'dashboard', 'server.log');
@@ -26,14 +27,14 @@ const outFd = openSync(outLog, 'a');
 const errFd = openSync(errLog, 'a');
 
 /*
- * 剥掉会话注入的 NODE_OPTIONS：从 WorkBuddy 终端/插件会话里拉起的后台进程
- * 会继承指向客户端版本化 shim 的 --require 路径，客户端升级后该路径失效，
- * 之后任何用 node 拉起的子进程都会启动即失败。代理变量保留（上游 curl 需要）。
+ * 剥掉会话注入的 NODE_OPTIONS，并解析稳定系统 Node（避免客户端会话清理时
+ * 把控制台与全部桥实例一并带走）；若仍在 Electron 宿主上直接运行则保留
+ * ELECTRON_RUN_AS_NODE=1（issue #45）。代理变量保留（上游 curl 需要）。
  */
-const cleanEnv = { ...process.env, ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
-delete cleanEnv.NODE_OPTIONS;
+const nodeExe = resolveStableNode();
+const cleanEnv = buildSpawnNodeEnv(nodeExe);
 
-const child = spawn(process.execPath, [join(ROOT, 'dashboard', 'server.mjs')], {
+const child = spawn(nodeExe, [join(ROOT, 'dashboard', 'server.mjs')], {
   cwd: ROOT,
   detached: true,
   windowsHide: true,
@@ -48,4 +49,4 @@ child.on('error', (err) => {
   process.exitCode = 1;
 });
 child.unref();
-process.stdout.write(`[launch] console started, pid=${child.pid}\n`);
+process.stdout.write(`[launch] console started, pid=${child.pid}, node=${nodeExe}\n`);

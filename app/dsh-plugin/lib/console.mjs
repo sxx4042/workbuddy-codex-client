@@ -16,6 +16,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, openSync, closeSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { resolveStableNode } from '../vendor/lib/node-runtime.mjs';
 
 /**
  * 用来确认端口上**是我们自己的控制台**的标记。
@@ -150,7 +151,8 @@ export class ConsoleSupervisor {
     this.port = options.port || 8792;
     this.autoStart = options.autoStart !== false;
     this.idleExitMs = Number(options.idleExitMs) > 0 ? Number(options.idleExitMs) : 0;
-    this.nodePath = options.nodePath || process.execPath;
+    // 同 BridgeSupervisor：Electron 宿主下换真 Node，避免常驻控制台锁死 DSH 的 exe。
+    this.nodePath = options.nodePath || resolveStableNode();
     this.env = options.env || {};
     this.onLog = options.onLog || (() => {});
     /** 只有「本进程亲手拉起的」控制台才由我们停；别人起的（双击 启动.cmd）不动。 */
@@ -335,6 +337,39 @@ export class ConsoleSupervisor {
     try {
       const child = spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: true });
       // 打不开浏览器不影响服务本身，但要能如实回报（面板据此提示"请手动打开"）
+      child.on('error', () => {});
+      child.unref();
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) };
+    }
+  }
+
+  /**
+   * 拉起系统托盘常驻图标（Windows 下通过 tools/launch-tray.mjs，单实例互斥防重复）。
+   * 非 Windows 平台静默跳过，避免报错。
+   *
+   * @returns {{ok: boolean, skipped?: boolean, reason?: string, error?: string}}
+   */
+  launchTray() {
+    if (process.platform !== 'win32') {
+      return { ok: false, skipped: true, reason: 'non-windows' };
+    }
+    const launcher = join(this.projectRoot, 'tools', 'launch-tray.mjs');
+    if (!existsSync(launcher)) {
+      return { ok: false, error: 'tray launcher not found' };
+    }
+    try {
+      const nodeExe = resolveStableNode();
+      const cleanEnv = { ...process.env, ...(process.versions?.electron && nodeExe === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
+      delete cleanEnv.NODE_OPTIONS;
+      const child = spawn(nodeExe, [launcher], {
+        cwd: this.projectRoot,
+        detached: true,
+        windowsHide: true,
+        stdio: 'ignore',
+        env: cleanEnv,
+      });
       child.on('error', () => {});
       child.unref();
       return { ok: true };

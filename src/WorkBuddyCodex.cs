@@ -14,14 +14,14 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("WorkBuddy Codex")]
 [assembly: AssemblyProduct("WorkBuddy Codex")]
-[assembly: AssemblyDescription("WorkBuddy Codex 1.0.1 Beta")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
-[assembly: AssemblyInformationalVersion("1.0.1 Beta")]
+[assembly: AssemblyDescription("WorkBuddy Codex 1.0.2 Beta")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyInformationalVersion("1.0.2 Beta")]
 
 static class Program
 {
-    const string AppTitle = "WorkBuddy Codex 1.0.1 Beta";
+    const string AppTitle = "WorkBuddy Codex 1.0.2 Beta";
     const string ResourceName = "payload.zip";
 
     [STAThread]

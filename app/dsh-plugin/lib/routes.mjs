@@ -128,6 +128,8 @@ export function createRouteTable(deps) {
    */
   getAutoSwitch = () => ({ after: 0, envKey: '', envFile: '' }),
   setAutoSwitch = async () => { throw new Error('auto-switch editing is unavailable'); },
+  getPoolConfig = async () => ({ ok: true, after: 0, mode: 'off', strategy: 'smart', rules: {}, excludedUids: [], pool: null }),
+  setPoolConfig = async () => { throw new Error('pool configuration editing is unavailable'); },
   /** 对话导入请求入口（`/workbuddy/import` POST；测试可注入）。 */
   importRequest = runImportRequest,
   /** 会话盘点（GET `/workbuddy/import`；默认走 off-thread 异步扫描，测试可注入）。 */
@@ -668,6 +670,40 @@ export function createRouteTable(deps) {
         }
       },
     },
+    {
+      kind: 'exact',
+      path: '/workbuddy/pool/config',
+      async handler(req, res) {
+        if (req.method === 'GET') {
+          if (readOnly(req, res)) return;
+          try {
+            // ?refresh=1：强制重读各号余额（对话页胶囊点击刷新时用），默认走桥缓存；
+            // ?brief=1：非多号协同时不拉各号余额（常驻轮询用）
+            const url = new URL(req.url, 'http://127.0.0.1');
+            const refresh = url.searchParams.get('refresh') === '1';
+            const brief = url.searchParams.get('brief') === '1';
+            const data = await getPoolConfig({ refresh, brief });
+            return sendJson(res, 200, { ok: true, ...data });
+          } catch (error) {
+            log('panel pool-config read failed', error);
+            return sendJson(res, 200, { ok: false, error: String(error?.message || error) });
+          }
+        }
+        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'GET or POST only' });
+        if (!guard(req)) return sendJson(res, 403, { ok: false, error: 'missing x-workbuddy-panel header' });
+        try {
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== 'object') {
+            return sendJson(res, 400, { ok: false, error: 'invalid body' });
+          }
+          const result = await setPoolConfig(body);
+          return sendJson(res, 200, { ok: true, ...result });
+        } catch (error) {
+          log('panel pool-config write failed', error);
+          return sendJson(res, 200, { ok: false, error: String(error?.message || error) });
+        }
+      },
+    },
       {
       kind: 'exact',
       path: '/workbuddy/tps',
@@ -1186,7 +1222,11 @@ export function createRouteTable(deps) {
             const result = await consoleSupervisor.stop();
             return sendJson(res, 200, { ok: result.ok, action, url: consoleSupervisor.url, result });
           }
+          const withTray = body?.tray === true || action === 'start-tray';
           const result = await consoleSupervisor.ensure({});
+          const tray = withTray && result.ok && typeof consoleSupervisor.launchTray === 'function'
+            ? consoleSupervisor.launchTray()
+            : (withTray ? { ok: false, skipped: true, reason: 'unavailable' } : undefined);
           /*
            * 用户点了「启动控制台」→ 就绪后**直接用系统浏览器打开**。
            *
@@ -1203,9 +1243,10 @@ export function createRouteTable(deps) {
             : { ok: false, error: 'openInBrowser unavailable' };
           return sendJson(res, 200, {
             ok: result.ok,
-            action: 'start',
+            action: withTray ? 'start-tray' : 'start',
             url: consoleSupervisor.url,
             opened: opened.ok === true,
+            ...(tray !== undefined ? { tray } : {}),
             ...(opened.ok === false && opened.error && typeof consoleSupervisor.openInBrowser === 'function'
               ? { openError: opened.error }
               : {}),
